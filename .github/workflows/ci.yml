@@ -77,10 +77,6 @@ jobs:
           tags: nginx-proxy:test
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Scan image for OS and package vulnerabilities
-        # Verified via Go's module checksum database (sum.golang.org); catches
-        # fixable HIGH/CRITICAL CVEs in Alpine, OpenSSL, PCRE2, nginx and Go.
-        run: go run github.com/anchore/grype/cmd/grype@v0.104.0 docker:nginx-proxy:test --fail-on high --only-fixed
       - name: Routing, TLS, events and rollback
         run: test/integration.sh nginx-proxy:test
       - name: Built-in ACME against Pebble
@@ -89,3 +85,7 @@ jobs:
         run: test/socket-proxy.sh nginx-proxy:test
       - name: Forwarded headers from TRUSTED_PROXIES
         run: test/trusted-proxies.sh nginx-proxy:test
+      - name: Scan image for OS and package vulnerabilities
+        # Verified via Go's module checksum database (sum.golang.org); catches
+        # fixable HIGH/CRITICAL CVEs in Alpine, OpenSSL, PCRE2, nginx and Go.
+        run: go run github.com/anchore/grype/cmd/grype@v0.104.0 docker:nginx-proxy:test --fail-on high --only-fixed
