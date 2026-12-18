@@ -898,3 +898,140 @@ func TestIsolateAbortsOnContextTimeout(t *testing.T) {
 		t.Fatalf("Isolate should stop immediately after timeout, made %d calls", calls)
 	}
 }
+
+func TestMTLSClientCertificates(t *testing.T) {
+	self := ctr("proxy", nil, nil, map[string]string{"web": "172.20.0.2"})
+	fs := fakeFS{
+		CertDir + "/app.test.crt":     true,
+		CertDir + "/app.test.key":     true,
+		CertDir + "/app.test.ca.crt":  true,
+		CertDir + "/app.test.crl.pem": true,
+		CertDir + "/nocli.test.crt":   true,
+		CertDir + "/nocli.test.key":   true,
+	}
+
+	// Host with <host>.ca.crt + <host>.crl.pem automatically enables ssl_verify_client on.
+	c := ctr("app", map[string]string{"VIRTUAL_HOST": "app.test", "SSL_VERIFY_DEPTH": "2"}, nil, map[string]string{"web": "172.20.0.3"})
+	cfg := Build(defaults(), []*docker.Container{self, c}, self, fs)
+	out := render(t, cfg)
+	for _, want := range []string{
+		"ssl_client_certificate /etc/nginx/certs/app.test.ca.crt;",
+		"ssl_crl /etc/nginx/certs/app.test.crl.pem;",
+		"ssl_verify_client on;",
+		"ssl_verify_depth 2;",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("rendered config is missing %q", want)
+		}
+	}
+	files := cfg.Files()
+	for _, f := range []string{CertDir + "/app.test.ca.crt", CertDir + "/app.test.crl.pem"} {
+		if !slices.Contains(files, f) {
+			t.Errorf("Config.Files() must track %s", f)
+		}
+	}
+
+	// Container cannot weaken proxy-level SSL_VERIFY_CLIENT=on.
+	s, err := SettingsFromEnv(map[string]string{"SSL_VERIFY_CLIENT": "on"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	weaker := ctr("app", map[string]string{"VIRTUAL_HOST": "app.test", "SSL_VERIFY_CLIENT": "off"}, nil, map[string]string{"web": "172.20.0.3"})
+	cfg = Build(s, []*docker.Container{self, weaker}, self, fs)
+	if got := cfg.VHosts[0].VerifyClient; got != "on" {
+		t.Fatalf("container weakened proxy SSL_VERIFY_CLIENT=on to %q", got)
+	}
+
+	// SSL_VERIFY_CLIENT=on without a CA file fails closed (ssl_reject_handshake on).
+	noCA := ctr("nocli", map[string]string{"VIRTUAL_HOST": "nocli.test", "SSL_VERIFY_CLIENT": "on"}, nil, map[string]string{"web": "172.20.0.4"})
+	cfg = Build(defaults(), []*docker.Container{self, noCA}, self, fs)
+	if cfg.VHosts[0].Cert != "" {
+		t.Fatalf("SSL_VERIFY_CLIENT=on without CA must fail closed, got Cert=%q", cfg.VHosts[0].Cert)
+	}
+	if !strings.Contains(render(t, cfg), "ssl_reject_handshake on;") {
+		t.Fatal("host missing client CA must reject HTTPS handshakes")
+	}
+
+	// Invalid values are refused.
+	if _, err := SettingsFromEnv(map[string]string{"SSL_VERIFY_CLIENT": "bogus"}); err == nil {
+		t.Error("invalid proxy SSL_VERIFY_CLIENT must fail")
+	}
+	if _, err := SettingsFromEnv(map[string]string{"SSL_VERIFY_DEPTH": "99"}); err == nil {
+		t.Error("out-of-range proxy SSL_VERIFY_DEPTH must fail")
+	}
+	badCtr := ctr("bad", map[string]string{"VIRTUAL_HOST": "app.test", "SSL_VERIFY_CLIENT": "bogus"}, nil, map[string]string{"web": "172.20.0.5"})
+	if cfg := Build(defaults(), []*docker.Container{self, badCtr}, self, fs); len(cfg.VHosts) != 0 {
+		t.Error("container with invalid SSL_VERIFY_CLIENT must be rejected")
+	}
+}
+
+func TestProxyProtocolSettingsAndRender(t *testing.T) {
+	// ENABLE_PROXY_PROTOCOL=true without TRUSTED_PROXIES must be refused.
+	if _, err := SettingsFromEnv(map[string]string{"ENABLE_PROXY_PROTOCOL": "true"}); err == nil {
+		t.Fatal("ENABLE_PROXY_PROTOCOL=true without TRUSTED_PROXIES must fail")
+	}
+
+	s, err := SettingsFromEnv(map[string]string{
+		"ENABLE_PROXY_PROTOCOL": "true",
+		"TRUSTED_PROXIES":       "10.0.0.5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.RealIPHeader != "proxy_protocol" {
+		t.Fatalf("RealIPHeader = %q, want proxy_protocol", s.RealIPHeader)
+	}
+	self := ctr("proxy", nil, nil, map[string]string{"web": "172.20.0.2"})
+	c := ctr("app", map[string]string{"VIRTUAL_HOST": "app.test"}, nil, map[string]string{"web": "172.20.0.3"})
+	out := render(t, Build(s, []*docker.Container{self, c}, self, fakeFS{}))
+	for _, want := range []string{
+		"set_real_ip_from 10.0.0.5/32;",
+		"real_ip_header proxy_protocol;",
+		"listen 80 proxy_protocol default_server;",
+		"listen 443 ssl proxy_protocol default_server;",
+		"listen 80 proxy_protocol;",
+		"listen 443 ssl proxy_protocol;",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("PROXY protocol config missing %q", want)
+		}
+	}
+}
+
+func TestHTTP3DefaultsOffAndRendersCleanly(t *testing.T) {
+	self := ctr("proxy", nil, nil, map[string]string{"web": "172.20.0.2"})
+	fs := fakeFS{CertDir + "/app.test.crt": true, CertDir + "/app.test.key": true}
+
+	// Off by default, and container label cannot enable it.
+	c := ctr("app", map[string]string{"VIRTUAL_HOST": "app.test"}, map[string]string{labelPrefix + "http3.enable": "true"}, map[string]string{"web": "172.20.0.3"})
+	out := render(t, Build(defaults(), []*docker.Container{self, c}, self, fs))
+	if strings.Contains(out, "quic") || strings.Contains(out, "Alt-Svc") {
+		t.Fatal("HTTP/3 must remain disabled when ENABLE_HTTP3 is false")
+	}
+
+	// Enabled on proxy: fallback default_server gets reuseport once, vhost gets quic + Alt-Svc.
+	s, err := SettingsFromEnv(map[string]string{"ENABLE_HTTP3": "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out = render(t, Build(s, []*docker.Container{self, c}, self, fs))
+	if strings.Count(out, "reuseport") != 1 {
+		t.Fatalf("expected exactly one reuseport directive, got %d:\n%s", strings.Count(out, "reuseport"), out)
+	}
+	for _, want := range []string{
+		"listen 443 quic reuseport;",
+		"listen 443 quic;",
+		`add_header Alt-Svc 'h3=":443"; ma=86400' always;`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("HTTP/3 config missing %q", want)
+		}
+	}
+
+	// Container label http3.enable=false disables Alt-Svc and non-default quic.
+	off := ctr("app", map[string]string{"VIRTUAL_HOST": "app.test"}, map[string]string{labelPrefix + "http3.enable": "false"}, map[string]string{"web": "172.20.0.3"})
+	out = render(t, Build(s, []*docker.Container{self, off}, self, fs))
+	if strings.Contains(out, "Alt-Svc") {
+		t.Fatal("http3.enable=false must suppress Alt-Svc header")
+	}
+}

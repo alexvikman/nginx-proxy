@@ -116,7 +116,7 @@ same image tag. See [Security](#security) before exposing the proxy.
    - or keep it and set `ENABLE_ACME=false` on the proxy.
 
 The differences and missing features are listed under
-[Not supported yet](#not-supported-yet).
+[Not supported](#not-supported).
 
 ## Configuration
 
@@ -133,6 +133,8 @@ The differences and missing features are listed under
 | `HTTPS_METHOD` | proxy value | `redirect`, `noredirect`, `nohttp` or `nohttps`. |
 | `HSTS` | proxy value | `Strict-Transport-Security` value, or `off`. |
 | `SSL_POLICY` | proxy value | `Mozilla-Intermediate`, `Mozilla-Modern` or `Mozilla-Old`. |
+| `SSL_VERIFY_CLIENT` | `on` when `<host>.ca.crt` or `default.ca.crt` exists | mTLS client certificate verification: `on`, `off`, `optional` or `optional_no_ca`. Cannot weaken the proxy setting. |
+| `SSL_VERIFY_DEPTH` | proxy value (`1`) | Maximum mTLS certificate chain depth (`1`–`10`). |
 | `CERT_NAME` | | Use `/etc/nginx/certs/<CERT_NAME>.crt` instead of the per-host lookup. |
 | `NETWORK_ACCESS` | `external` | `internal` only allows clients from `network_internal.conf`. Any other value than `external` is treated as `internal`. |
 | `SERVER_TOKENS` | | `server_tokens` for this host. |
@@ -145,6 +147,7 @@ The differences and missing features are listed under
 | label `com.github.nginx-proxy.nginx-proxy.keepalive` | `auto` | Upstream keepalive: `auto` (2 × servers), a number, or `disabled`. |
 | label `com.github.nginx-proxy.nginx-proxy.loadbalance` | | Upstream directive, e.g. `least_conn;`. |
 | label `com.github.nginx-proxy.nginx-proxy.http2.enable` | proxy value | HTTP/2 for this host. |
+| label `com.github.nginx-proxy.nginx-proxy.http3.enable` | proxy value | Disable HTTP/3 (`false`) for this host when `ENABLE_HTTP3=true`. |
 | label `com.github.nginx-proxy.nginx-proxy.non-get-redirect` | proxy value | `307` or `308` for non-GET HTTPS redirects. |
 | label `com.github.nginx-proxy.nginx-proxy.trust-default-cert` | proxy value | Fall back to `default.crt`. |
 
@@ -189,10 +192,14 @@ that container, which must be visible to the proxy.
 | `HSTS` | `max-age=31536000` | Default for all hosts. |
 | `SSL_POLICY` | `Mozilla-Intermediate` | Default for all hosts. |
 | `MIN_SSL_POLICY` | `Mozilla-Intermediate` (or `Mozilla-Old` when `SSL_POLICY=Mozilla-Old`) | Minimum TLS policy any container may request. |
+| `SSL_VERIFY_CLIENT` | `on` when a `.ca.crt` file exists | Default mTLS verification mode (`on`, `off`, `optional`, `optional_no_ca`). Containers cannot weaken this floor. |
+| `SSL_VERIFY_DEPTH` | `1` | Default mTLS certificate chain depth (`1`–`10`). |
 | `UPSTREAM_SSL_VERIFY` | `false` | Verify upstream TLS certificates for `https` and `grpcs` backends. |
 | `UPSTREAM_SSL_CA` | `/etc/ssl/certs/ca-certificates.crt` | Trusted CA bundle for upstream TLS verification. |
 | `HTTP_PORT` / `HTTPS_PORT` | `80` / `443` | Ports nginx listens on inside the container. |
 | `ENABLE_HTTP2` | `true` | |
+| `ENABLE_HTTP3` | `false` | Opt-in HTTP/3 (QUIC) on UDP `HTTPS_PORT` (publish `443:443/udp` when enabled). |
+| `ENABLE_PROXY_PROTOCOL` | `false` | Accept PROXY protocol on `HTTP_PORT` and `HTTPS_PORT`. Requires `TRUSTED_PROXIES`; defaults `REAL_IP_HEADER` to `proxy_protocol`. |
 | `ENABLE_IPV6` | `false` | Also listen on `[::]`. |
 | `PREFER_IPV6_NETWORK` | `false` | Reach containers over IPv6 when they have an address. |
 | `TRUSTED_PROXIES` | | Addresses and CIDR ranges of the proxies in front, separated by commas, and `cloudflare` for [Cloudflare's ranges](https://www.cloudflare.com/ips/). Only requests from these get their client address and `X-Forwarded-*` headers believed; from Cloudflare, only the client address and scheme. Replaces `TRUST_DOWNSTREAM_PROXY`. See [Behind a CDN or load balancer](#behind-a-cdn-or-load-balancer). |
@@ -274,6 +281,7 @@ when Cloudflare announces a change.
 | Path | Purpose |
 |---|---|
 | `/etc/nginx/certs/<host>.crt`, `.key` | Certificate for a host. The parent domain's certificate is used for one subdomain level. `default.crt` is the fallback. |
+| `/etc/nginx/certs/<host>.ca.crt`, `<host>.crl.pem`, `default.ca.crt`, `default.crl.pem` | Client CA certificate (and optional CRL) for mTLS client verification (`ssl_verify_client`). |
 | `/etc/nginx/certs/<host>.chain.pem`, `<host>.dhparam.pem`, `dhparam.pem` | Optional TLS extras. |
 | `/etc/nginx/vhost.d/<host>` or `default` | Included in the host's `server` block. |
 | `/etc/nginx/vhost.d/<host>[_<sha1(path)>]_location` or `default_location` | Included in the `location` block. |
@@ -434,16 +442,23 @@ proxy passes on only the variables its version knows, so an older socket
 proxy would hide a variable a newer proxy reads. The proxy compares the two
 at startup and every 30 seconds, and logs an error when they differ.
 
-## Not supported yet
+## Not supported
+
+### Intentionally not supported
+
+- **OCSP stapling** — Let's Encrypt retired OCSP in 2025 in favour of
+  short-lived certificates and CRLs.
+- **The debug endpoint** — exposing container topology, internal IPs and
+  proxy configuration over HTTP is an unnecessary information leak.
+- **AWS `SSL_POLICY` presets** — Mozilla's `Mozilla-Intermediate` and
+  `Mozilla-Modern` policies cover modern TLS configurations cleanly.
+- **Separate-containers (`docker-gen`) mode** — keeping the Docker socket
+  out of the container that handles traffic is served by the minimal
+  `scratch` [socket proxy](#socket-proxy).
+
+### Not supported yet
 
 - `VIRTUAL_HOST_MULTIPORTS` (a warning is logged and `VIRTUAL_HOST` is used)
-- mTLS client certificates (`ca.crt`, `crl.pem`, `ssl_verify_client`)
-- HTTP/3, OCSP stapling, PROXY protocol, the debug endpoint
-- AWS `SSL_POLICY` presets (anything other than the Mozilla policies falls
-  back to `Mozilla-Intermediate`)
-- the separate-containers (docker-gen) mode. Its purpose, keeping the Docker
-  socket out of the container that handles traffic, is served by the
-  [socket proxy](#socket-proxy).
 - Docker API over TLS (`DOCKER_TLS_VERIFY`)
 
 Differences from upstream: `server_tokens` defaults to `off`,

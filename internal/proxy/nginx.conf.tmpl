@@ -144,9 +144,15 @@ proxy_set_header Proxy "";
 {{- end }}
 
 {{- define "listen" }}
-    listen {{ .Port }}{{ if .TLS }} ssl{{ end }}{{ if .Default }} default_server{{ end }};
+    listen {{ .Port }}{{ if .TLS }} ssl{{ end }}{{ if .ProxyProtocol }} proxy_protocol{{ end }}{{ if .Default }} default_server{{ end }};
     {{- if .IPv6 }}
-    listen [::]:{{ .Port }}{{ if .TLS }} ssl{{ end }}{{ if .Default }} default_server{{ end }};
+    listen [::]:{{ .Port }}{{ if .TLS }} ssl{{ end }}{{ if .ProxyProtocol }} proxy_protocol{{ end }}{{ if .Default }} default_server{{ end }};
+    {{- end }}
+    {{- if and .TLS .QUIC }}
+    listen {{ .Port }} quic{{ if .Default }} reuseport{{ end }};
+    {{- if .IPv6 }}
+    listen [::]:{{ .Port }} quic{{ if .Default }} reuseport{{ end }};
+    {{- end }}
     {{- end }}
 {{- end }}
 
@@ -317,7 +323,7 @@ upstream {{ .Name }} {
 
 server {
     server_name _;
-    {{- template "listen" (dict "Port" .HTTPPort "TLS" false "Default" true "IPv6" .EnableIPv6) }}
+    {{- template "listen" (dict "Port" .HTTPPort "TLS" false "Default" true "IPv6" .EnableIPv6 "ProxyProtocol" .EnableProxyProtocol "QUIC" false) }}
     {{- template "access_log" .EnableAccessLog }}
     {{- if .ACMEAcceptUnknownHost }}
     {{- template "acme_location" }}
@@ -332,7 +338,7 @@ server {
 
 server {
     server_name _;
-    {{- template "listen" (dict "Port" .HTTPSPort "TLS" true "Default" true "IPv6" .EnableIPv6) }}
+    {{- template "listen" (dict "Port" .HTTPSPort "TLS" true "Default" true "IPv6" .EnableIPv6 "ProxyProtocol" .EnableProxyProtocol "QUIC" .EnableHTTP3) }}
     {{- if .EnableHTTP2 }}
     http2 on;
     {{- end }}
@@ -361,7 +367,7 @@ server {
 {{- if $vh.ServeHTTP }}
 server {
     server_name {{ $vh.Host }};
-    {{- template "listen" (dict "Port" $root.HTTPPort "TLS" false "Default" $vh.Default "IPv6" $root.EnableIPv6) }}
+    {{- template "listen" (dict "Port" $root.HTTPPort "TLS" false "Default" $vh.Default "IPv6" $root.EnableIPv6 "ProxyProtocol" $root.EnableProxyProtocol "QUIC" false) }}
     {{- if $vh.ACMEChallenge }}
     {{- template "acme_location" }}
     {{- end }}
@@ -383,7 +389,7 @@ server {
 # HTTP is disabled for this host; only ACME challenges are answered on port {{ $root.HTTPPort }}.
 server {
     server_name {{ $vh.Host }};
-    {{- template "listen" (dict "Port" $root.HTTPPort "TLS" false "Default" false "IPv6" $root.EnableIPv6) }}
+    {{- template "listen" (dict "Port" $root.HTTPPort "TLS" false "Default" false "IPv6" $root.EnableIPv6 "ProxyProtocol" $root.EnableProxyProtocol "QUIC" false) }}
     {{- template "acme_location" }}
     location / {
         return 503;
@@ -394,9 +400,12 @@ server {
 
 server {
     server_name {{ $vh.Host }};
-    {{- template "listen" (dict "Port" $root.HTTPSPort "TLS" true "Default" $vh.Default "IPv6" $root.EnableIPv6) }}
+    {{- template "listen" (dict "Port" $root.HTTPSPort "TLS" true "Default" $vh.Default "IPv6" $root.EnableIPv6 "ProxyProtocol" $root.EnableProxyProtocol "QUIC" (or $vh.HTTP3 (and $vh.Default $root.EnableHTTP3))) }}
     {{- if $vh.HTTP2 }}
     http2 on;
+    {{- end }}
+    {{- if and $vh.Default $root.EnableHTTP3 (not $vh.HTTP3) }}
+    http3 off;
     {{- end }}
     {{- if $vh.Cert }}
     {{- template "ssl_policy" $vh.SSLPolicy }}
@@ -404,6 +413,21 @@ server {
     ssl_certificate_key /etc/nginx/certs/{{ $vh.Cert }}.key;
     {{- if $vh.DHParam }}
     ssl_dhparam {{ $vh.DHParam }};
+    {{- end }}
+    {{- if $vh.ClientCA }}
+    ssl_client_certificate {{ $vh.ClientCA }};
+    {{- end }}
+    {{- if $vh.ClientCRL }}
+    ssl_crl {{ $vh.ClientCRL }};
+    {{- end }}
+    {{- if $vh.VerifyClient }}
+    ssl_verify_client {{ $vh.VerifyClient }};
+    {{- end }}
+    {{- if $vh.VerifyDepth }}
+    ssl_verify_depth {{ $vh.VerifyDepth }};
+    {{- end }}
+    {{- if $vh.HTTP3 }}
+    add_header Alt-Svc 'h3=":{{ $vh.ExternalHTTPSPort }}"; ma=86400' always;
     {{- end }}
     {{- if $vh.HSTS }}
     set $sts_header "";

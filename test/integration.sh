@@ -61,11 +61,24 @@ check() {
 }
 
 docker network create "$NET" >/dev/null
-mkdir -p "$WORK/certs" "$WORK/vhost.d"
+mkdir -p "$WORK/certs" "$WORK/vhost.d" "$WORK/client"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
 	-subj "/CN=tls.test" -addext "subjectAltName=DNS:tls.test" \
 	-keyout "$WORK/certs/tls.test.key" -out "$WORK/certs/tls.test.crt" 2>/dev/null
-chmod 644 "$WORK/certs/"*
+# Server cert + client CA + signed client cert for mTLS end-to-end check.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+	-subj "/CN=mtls.test" -addext "subjectAltName=DNS:mtls.test" \
+	-keyout "$WORK/certs/mtls.test.key" -out "$WORK/certs/mtls.test.crt" 2>/dev/null
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+	-subj "/CN=mTLS Test CA" -addext "basicConstraints=critical,CA:TRUE" \
+	-keyout "$WORK/client/ca.key" -out "$WORK/certs/mtls.test.ca.crt" 2>/dev/null
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+	-subj "/CN=test-client" \
+	-keyout "$WORK/client/client.key" -out "$WORK/client/client.csr" 2>/dev/null
+openssl x509 -req -in "$WORK/client/client.csr" \
+	-CA "$WORK/certs/mtls.test.ca.crt" -CAkey "$WORK/client/ca.key" -CAcreateserial \
+	-out "$WORK/client/client.crt" -days 2 2>/dev/null
+chmod 644 "$WORK/certs/"* "$WORK/client/"*
 
 # The proxy runs with the reduced privileges and read-only root filesystem the
 # README recommends, so that setup is the one that is tested.
@@ -84,6 +97,7 @@ docker run -d --label "$RUN_ID" --name "$RUN_ID-proxy" --network "$NET" \
 	-e ENABLE_ACME=false \
 	"$IMAGE" >/dev/null
 docker run -d --label "$RUN_ID" --name "$RUN_ID-client" --network "$NET" \
+	-v "$WORK/client:/client:ro" \
 	--entrypoint sleep "$IMAGE" infinity >/dev/null
 PROXY_IP="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}" "$RUN_ID-proxy")"
 HTTP="$PROXY_IP"
@@ -91,6 +105,7 @@ HTTP="$PROXY_IP"
 backend a -e VIRTUAL_HOST=a.test -e VIRTUAL_PORT=8080
 backend b -e VIRTUAL_HOST=b.test -e VIRTUAL_PORT=8080 -e VIRTUAL_PATH=/b/ -e VIRTUAL_DEST=/
 backend tls -e VIRTUAL_HOST=tls.test -e VIRTUAL_PORT=8080
+backend mtls -e VIRTUAL_HOST=mtls.test -e VIRTUAL_PORT=8080
 backend evil -e "VIRTUAL_HOST=evil.test;" -e VIRTUAL_PORT=8080
 # nginx expands variables in proxy_pass: as a host name this would let the
 # client choose where the proxy connects to.
@@ -104,6 +119,8 @@ check "VIRTUAL_PATH + VIRTUAL_DEST rewrite" "body:api-b" -H "Host: b.test" "http
 check "missing root location returns DEFAULT_ROOT" 404 -H "Host: b.test" "http://$HTTP/"
 check "HTTP redirects to HTTPS when a cert exists" 301 -H "Host: tls.test" "http://$HTTP/"
 check "HTTPS with certificate" "body:hello-tls" -k --resolve "tls.test:443:$PROXY_IP" "https://tls.test/"
+check "mTLS rejects request without client certificate" 400 -k --resolve "mtls.test:443:$PROXY_IP" "https://mtls.test/"
+check "mTLS accepts request with valid client certificate" "body:hello-mtls" -k --cert /client/client.crt --key /client/client.key --resolve "mtls.test:443:$PROXY_IP" "https://mtls.test/"
 check "HTTPS without certificate is rejected" 000 -k --resolve "a.test:443:$PROXY_IP" "https://a.test/"
 check "ACME challenge path is served on redirecting hosts" 404 -H "Host: tls.test" "http://$HTTP/.well-known/acme-challenge/missing"
 check "unsafe VIRTUAL_HOST is ignored" 503 -H "Host: evil.test;" "http://$HTTP/"
