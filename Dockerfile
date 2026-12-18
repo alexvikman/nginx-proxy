@@ -24,7 +24,8 @@ ARG VERSION=dev
 ENV NGINX_PROXY_VERSION=${VERSION} \
     DOCKER_HOST=unix:///tmp/docker.sock
 
-RUN rm -f /etc/nginx/conf.d/default.conf \
+RUN apk upgrade --no-cache \
+    && rm -f /etc/nginx/conf.d/default.conf \
     && mkdir -p /etc/nginx/certs /etc/nginx/vhost.d /etc/nginx/htpasswd \
        /etc/nginx/toplevel.conf.d /etc/nginx/dhparam \
        /usr/share/nginx/html/errors /usr/share/nginx/html/.well-known/acme-challenge
