@@ -40,6 +40,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Image metadata
         id: meta
@@ -54,6 +56,20 @@ jobs:
           labels: |
             org.opencontainers.image.title=nginx-proxy
             org.opencontainers.image.description=Automated nginx reverse proxy for Docker containers, with built-in ACME
+
+      - name: Socket proxy image metadata
+        id: sp_meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}-socket-proxy
+            type=semver,pattern={{major}}.{{minor}}-socket-proxy
+            type=raw,value=socket-proxy,enable={{is_default_branch}}
+            type=sha,format=short,suffix=-socket-proxy
+          labels: |
+            org.opencontainers.image.title=nginx-proxy-socket-proxy
+            org.opencontainers.image.description=Minimal scratch filtering Docker API proxy for nginx-proxy
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -82,17 +98,41 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Build and push scratch socket-proxy
+        id: build_sp
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: socket-proxy
+          platforms: linux/amd64,linux/arm64
+          push: true
+          sbom: true
+          provenance: mode=max
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+          tags: ${{ steps.sp_meta.outputs.tags }}
+          labels: ${{ steps.sp_meta.outputs.labels }}
+          annotations: ${{ steps.sp_meta.outputs.annotations }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      # Signs the multi-platform index that every tag pushed above points to,
-      # and with it the SBOM and provenance attached to it. README.md shows
+      # Signs the multi-platform indexes that every tag pushed above points to,
+      # and with them the SBOM and provenance attached to them. README.md shows
       # how to verify the signature.
-      - name: Sign image
+      - name: Sign images
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: cosign sign --yes "ghcr.io/${GITHUB_REPOSITORY,,}@${DIGEST}"
+          SP_DIGEST: ${{ steps.build_sp.outputs.digest }}
+        run: |
+          cosign sign --yes "ghcr.io/${GITHUB_REPOSITORY,,}@${DIGEST}"
+          cosign sign --yes "ghcr.io/${GITHUB_REPOSITORY,,}@${SP_DIGEST}"
 
       - name: Digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: echo "Published and signed $DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          SP_DIGEST: ${{ steps.build_sp.outputs.digest }}
+        run: |
+          echo "Published and signed proxy: $DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          echo "Published and signed socket-proxy: $SP_DIGEST" >> "$GITHUB_STEP_SUMMARY"

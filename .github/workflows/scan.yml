@@ -1,0 +1,28 @@
+name: Image CVE scan
+
+# Scans the published images every day so newly disclosed OS/Go vulnerabilities
+# are caught even before Dependabot opens a base-image pull request. Re-running
+# the Release workflow (workflow_dispatch) rebuilds with `apk upgrade --no-cache`
+# to pick up Alpine security fixes right away.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Scan published images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+      - name: Scan latest and socket-proxy images
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          go run github.com/anchore/grype/cmd/grype@v0.104.0 "registry:${repo}:latest" --fail-on high --only-fixed
+          go run github.com/anchore/grype/cmd/grype@v0.104.0 "registry:${repo}:socket-proxy" --fail-on high --only-fixed

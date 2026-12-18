@@ -29,46 +29,57 @@ ghcr.io/alexvikman/nginx-proxy:latest
 
 ```yaml
 services:
-  # The only container with the Docker socket. It answers the four read
-  # requests the proxy makes and has no published port.
+  # The only container with the Docker socket (minimal scratch image, no shell).
+  # It answers the four read requests the proxy makes and has no published port.
   socket-proxy:
-    image: ghcr.io/alexvikman/nginx-proxy:latest
-    command: socket-proxy
+    image: ghcr.io/alexvikman/nginx-proxy:socket-proxy
     networks: [docker-api]
     volumes:
       - /var/run/docker.sock:/tmp/docker.sock:ro
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     read_only: true
+    pids_limit: 64
+    mem_limit: 64m
     restart: unless-stopped
 
   proxy:
     image: ghcr.io/alexvikman/nginx-proxy:latest
-    networks: [default, docker-api]
+    networks: [proxy, docker-api]
     ports:
       - "80:80"
       - "443:443"
     environment:
       DOCKER_HOST: tcp://socket-proxy:2375
       DEFAULT_EMAIL: ops@example.com
-      TRUST_DOWNSTREAM_PROXY: "false" # no other proxy in front of this one
-      # Behind Cloudflare or a load balancer, use this instead:
+      # Behind Cloudflare or a load balancer, set this:
       # TRUSTED_PROXIES: cloudflare
     volumes:
       - certs:/etc/nginx/certs
     cap_drop: [ALL]
     cap_add: [CHOWN, SETGID, SETUID, NET_BIND_SERVICE]
     security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /run:rw,noexec,nosuid,nodev,size=4m
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+      - /etc/nginx/conf.d:rw,noexec,nosuid,nodev,size=16m
+      - /var/cache/nginx:rw,noexec,nosuid,nodev,size=64m
+      - /usr/share/nginx/html/.well-known/acme-challenge:rw,noexec,nosuid,nodev,size=4m
+    pids_limit: 256
+    mem_limit: 256m
     depends_on: [socket-proxy]
     restart: unless-stopped
 
   whoami:
     image: traefik/whoami
+    networks: [proxy]
     environment:
       VIRTUAL_HOST: whoami.example.com
       LETSENCRYPT_HOST: whoami.example.com
 
 networks:
+  proxy:
   docker-api:
     internal: true
 
@@ -177,13 +188,16 @@ that container, which must be visible to the proxy.
 | `HTTPS_METHOD` | `redirect` | Default for all hosts. |
 | `HSTS` | `max-age=31536000` | Default for all hosts. |
 | `SSL_POLICY` | `Mozilla-Intermediate` | Default for all hosts. |
+| `MIN_SSL_POLICY` | `Mozilla-Intermediate` (or `Mozilla-Old` when `SSL_POLICY=Mozilla-Old`) | Minimum TLS policy any container may request. |
+| `UPSTREAM_SSL_VERIFY` | `false` | Verify upstream TLS certificates for `https` and `grpcs` backends. |
+| `UPSTREAM_SSL_CA` | `/etc/ssl/certs/ca-certificates.crt` | Trusted CA bundle for upstream TLS verification. |
 | `HTTP_PORT` / `HTTPS_PORT` | `80` / `443` | Ports nginx listens on inside the container. |
 | `ENABLE_HTTP2` | `true` | |
 | `ENABLE_IPV6` | `false` | Also listen on `[::]`. |
 | `PREFER_IPV6_NETWORK` | `false` | Reach containers over IPv6 when they have an address. |
 | `TRUSTED_PROXIES` | | Addresses and CIDR ranges of the proxies in front, separated by commas, and `cloudflare` for [Cloudflare's ranges](https://www.cloudflare.com/ips/). Only requests from these get their client address and `X-Forwarded-*` headers believed; from Cloudflare, only the client address and scheme. Replaces `TRUST_DOWNSTREAM_PROXY`. See [Behind a CDN or load balancer](#behind-a-cdn-or-load-balancer). |
 | `REAL_IP_HEADER` | `CF-Connecting-IP` when `TRUSTED_PROXIES` is only `cloudflare`, `X-Forwarded-For` without `cloudflare` | Header the trusted proxies put the client address in. Required when `TRUSTED_PROXIES` lists `cloudflare` and other proxies. |
-| `TRUST_DOWNSTREAM_PROXY` | `true` | Forward client-supplied `X-Forwarded-*` headers. Set to `false` unless another proxy sits in front: the headers, `X-Forwarded-For` included, are then set from the connection alone. Ignored when `TRUSTED_PROXIES` is set. |
+| `TRUST_DOWNSTREAM_PROXY` | `false` | Forward client-supplied `X-Forwarded-*` headers. Defaults to `false` so client-supplied headers (`X-Forwarded-For` included) are replaced from the connection alone. Prefer `TRUSTED_PROXIES` when another proxy sits in front. Ignored when `TRUSTED_PROXIES` is set. |
 | `TRUST_DEFAULT_CERT` | `true` | Use `default.crt` for hosts without their own certificate. |
 | `ENABLE_HTTP_ON_MISSING_CERT` | `true` | |
 | `NON_GET_REDIRECT` | `301` | |
@@ -272,10 +286,18 @@ when Cloudflare announces a change.
 | `/usr/share/nginx/html/errors/50x.html` | Custom error page. |
 
 For regex hosts, `<host>` is the SHA-1 of the regex. Other hosts are looked
-up as the container wrote them and then in lower case, so the files for
-`app.example.com` also apply to a container that announces
-`App.Example.com`. Changes to any of these files are picked up within 30
-seconds, and certificate renewals within seconds.
+up as the container wrote them and then in lower case (and without a leading
+`.`), so the files for `app.example.com` also apply to a container that
+announces `App.Example.com` or `.app.example.com`. Changes to any of these
+files are picked up within 30 seconds, and certificate renewals within seconds.
+
+> **Note on nginx directive inheritance:** In nginx, adding any
+> `proxy_set_header` inside a `vhost.d/<host>` or `vhost.d/<host>_location`
+> file clears all `http`-level `proxy_set_header` directives (including
+> `X-Forwarded-*`, `X-Real-IP`, and `Proxy ""`) for that block. Likewise,
+> adding any `add_header` inside a `location` block clears the server-level
+> `Strict-Transport-Security` header. Repeat those directives if you add
+> custom headers in `vhost.d`.
 
 ## TLS and ACME
 
@@ -318,13 +340,26 @@ master run as root. The nginx workers, which handle the traffic, run as the
 warning at startup when they can, which is the case for a world-writable
 socket or a socket group with the id of the image's `nginx` group.
 
-**Container privileges.** The proxy needs four capabilities: to bind ports
-80 and 443, and to start the nginx workers as an unprivileged user.
+**Container privileges and read-only rootfs.** The proxy needs four
+capabilities: to bind ports 80 and 443, and to start the nginx workers as an
+unprivileged user (keeping root master + `nginx` worker separation so a
+compromised worker cannot read `0600` private TLS keys or the ACME account
+key). Run it with `read_only: true`, `noexec,nosuid,nodev` tmpfs mounts, and
+resource limits (`pids_limit`, `mem_limit`):
 
 ```yaml
     cap_drop: [ALL]
     cap_add: [CHOWN, SETGID, SETUID, NET_BIND_SERVICE]
     security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /run:rw,noexec,nosuid,nodev,size=4m
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+      - /etc/nginx/conf.d:rw,noexec,nosuid,nodev,size=16m
+      - /var/cache/nginx:rw,noexec,nosuid,nodev,size=64m
+      - /usr/share/nginx/html/.well-known/acme-challenge:rw,noexec,nosuid,nodev,size=4m
+    pids_limit: 256
+    mem_limit: 256m
 ```
 
 The end-to-end tests run the proxy this way. Without `DAC_OVERRIDE`, root in
@@ -332,13 +367,21 @@ the container can only write certificates to a directory it owns. That is the
 case for a named volume. A bind-mounted directory of another user needs a
 `chown` to root, or `DAC_OVERRIDE` added.
 
-**Forwarded headers.** With the default `TRUST_DOWNSTREAM_PROXY=true`, the
-`X-Forwarded-Proto`, `-Host`, `-Port` and `-For` values any client sends
-reach your application, which may use them for redirects, links or the
-client address. With a CDN or load balancer in front, set `TRUSTED_PROXIES`
-instead, so only it is believed (see
-[Behind a CDN or load balancer](#behind-a-cdn-or-load-balancer)). Without
-one, set `TRUST_DOWNSTREAM_PROXY=false`.
+**Network segmentation and host hardening.** Only attach containers that
+should actually be routed to the proxy's network — keep databases, caches
+and internal admin services on separate `internal: true` networks so a
+compromised nginx worker cannot reach them. In production, also enable
+Docker `userns-remap` (or Rootless Docker) on the host, and when running
+behind Cloudflare or a load balancer, firewall ports 80/443 on the host to
+only accept connections from those trusted ranges.
+
+**Forwarded headers.** `TRUST_DOWNSTREAM_PROXY` defaults to `false`, so
+`X-Forwarded-Proto`, `-Host`, `-Port`, `-For` and `X-Real-IP` are derived
+from the connection alone across HTTP, gRPC, FastCGI and uWSGI backends.
+With a CDN or load balancer in front, set `TRUSTED_PROXIES` so only it is
+believed (see [Behind a CDN or load balancer](#behind-a-cdn-or-load-balancer)).
+Only set `TRUST_DOWNSTREAM_PROXY=true` if every connection arrives through
+a trusted proxy whose address cannot be listed.
 
 **`NETWORK_ACCESS=internal`** compares the address nginx sees with
 `network_internal.conf`. Where Docker does not preserve the client address
@@ -348,7 +391,10 @@ client addresses before relying on it.
 
 ### Socket proxy
 
-The same image runs as a filtering Docker API proxy with the `socket-proxy`
+A minimal `FROM scratch` image (containing only the static Go binary, with
+no shell, busybox or nginx) is published as
+`ghcr.io/alexvikman/nginx-proxy:socket-proxy` (and versioned tags
+`<version>-socket-proxy`). The main image also supports the `socket-proxy`
 command. It answers the four requests above and refuses everything else, so
 a compromised proxy cannot start, stop or exec into containers. It also
 rebuilds every response from the fields the proxy reads: of other
@@ -400,12 +446,14 @@ at startup and every 30 seconds, and logs an error when they differ.
   [socket proxy](#socket-proxy).
 - Docker API over TLS (`DOCKER_TLS_VERIFY`)
 
-Differences from upstream: `server_tokens` defaults to `off`, and no DH
-parameters are generated at startup. Provide `dhparam.pem` if you need DHE
-ciphers. ECDHE is used otherwise. Container values are validated more
-strictly (see [Proxied containers](#proxied-containers)), an unknown
-`NETWORK_ACCESS` value restricts instead of being ignored, and
-`TRUST_DOWNSTREAM_PROXY=false` also replaces `X-Forwarded-For`.
+Differences from upstream: `server_tokens` defaults to `off`,
+`TRUST_DOWNSTREAM_PROXY` defaults to `false` (and also replaces
+`X-Forwarded-For`), `MIN_SSL_POLICY` defaults to `Mozilla-Intermediate`,
+and no DH parameters are generated at startup. Provide `dhparam.pem` if you
+need DHE ciphers. ECDHE is used otherwise. Container values are validated
+more strictly (see [Proxied containers](#proxied-containers)), an unknown
+`NETWORK_ACCESS` value restricts instead of being ignored, and multi-container
+hosts aggregate TLS settings fail-closed.
 
 ## Releases and updates
 
@@ -415,14 +463,16 @@ Images are published to GitHub Container Registry for `linux/amd64` and
 
 | Tag | Updated |
 |---|---|
-| `latest` | every merge to `main` |
-| `sha-<commit>` | every build |
-| `<version>`, `<major>.<minor>` | on `v*` git tags |
+| `latest`, `socket-proxy` | every merge to `main` |
+| `sha-<commit>`, `sha-<commit>-socket-proxy` | every build |
+| `<version>`, `<major>.<minor>` (and `-socket-proxy`) | on `v*` git tags |
 
 Dependabot checks the nginx and Go base images and Go modules daily and
-opens a pull request for each update. The unit, end-to-end and ACME tests run
-on it, and a maintainer reviews and merges it: nothing is merged
-automatically. A merge publishes a new image right away.
+opens a pull request for each update. The unit, end-to-end, ACME and Grype
+image vulnerability checks run on it, and a maintainer reviews and merges
+it: nothing is merged automatically. A merge publishes new signed images
+right away. A daily scheduled workflow also scans the published images for
+newly disclosed OS or Go CVEs.
 
 The nginx and Go base images are pinned by digest in the `Dockerfile`, so
 an image tag that is published again with new content, for instance with

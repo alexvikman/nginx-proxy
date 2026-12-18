@@ -15,6 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # The newest patch release, as in the image's golang build stage:
@@ -60,6 +62,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -69,11 +77,26 @@ jobs:
           tags: nginx-proxy:test
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Build scratch socket-proxy image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: socket-proxy
+          load: true
+          tags: nginx-proxy:socket-proxy-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
       - name: Routing, TLS, events and rollback
         run: test/integration.sh nginx-proxy:test
       - name: Built-in ACME against Pebble
         run: test/acme.sh nginx-proxy:test
-      - name: Docker API through the socket proxy
-        run: test/socket-proxy.sh nginx-proxy:test
+      - name: Docker API through the scratch socket proxy
+        run: test/socket-proxy.sh nginx-proxy:test nginx-proxy:socket-proxy-test
       - name: Forwarded headers from TRUSTED_PROXIES
         run: test/trusted-proxies.sh nginx-proxy:test
+      - name: Scan images for OS and package vulnerabilities
+        # Verified via Go's module checksum database (sum.golang.org); catches
+        # fixable HIGH/CRITICAL CVEs in Alpine, OpenSSL, PCRE2, nginx and Go.
+        run: |
+          go run github.com/anchore/grype/cmd/grype@v0.104.0 docker:nginx-proxy:test --fail-on high --only-fixed
+          go run github.com/anchore/grype/cmd/grype@v0.104.0 docker:nginx-proxy:socket-proxy-test --fail-on high --only-fixed

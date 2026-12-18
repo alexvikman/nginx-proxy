@@ -36,21 +36,26 @@ import (
 )
 
 const (
-	renewBefore   = 30 * 24 * time.Hour
-	checkInterval = 12 * time.Hour
-	minBackoff    = 10 * time.Minute
-	maxBackoff    = 24 * time.Hour
-	orderTimeout  = 3 * time.Minute
+	renewBefore        = 30 * 24 * time.Hour
+	checkInterval      = 12 * time.Hour
+	minBackoff         = 10 * time.Minute
+	maxBackoff         = 24 * time.Hour
+	orderTimeout       = 3 * time.Minute
+	maxFailuresPerPass = 10
 )
 
 // tokenRe is the base64url alphabet that RFC 8555 section 8.3 limits
-// challenge tokens to.
-var tokenRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+// challenge tokens to, with a safe filename length bound.
+var tokenRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,255}$`)
 
 // Manager keeps certificates for the wanted domains valid.
 type Manager struct {
 	CertDir      string
 	ChallengeDir string
+	// DefaultEmail is the proxy-level contact email used when registering the
+	// shared ACME account. When set, container LETSENCRYPT_EMAIL values cannot
+	// override the shared account contact.
+	DefaultEmail string
 	OnChange     func() // called after a certificate was written
 	// LocalHTTP is the address nginx listens on for plain HTTP (e.g.
 	// "127.0.0.1:80"). Before asking the CA to validate, the challenge is
@@ -58,6 +63,9 @@ type Manager struct {
 	// avoids spending the CA's failed-validation rate limit on a
 	// misconfigured host.
 	LocalHTTP string
+	// CertMu, when set, is write-locked while replacing a certificate/key pair
+	// on disk so concurrent nginx -t checks never see a mismatched pair.
+	CertMu *sync.RWMutex
 
 	mu       sync.Mutex
 	wanted   []proxy.ACMERequest
@@ -85,6 +93,9 @@ func (m *Manager) init() {
 func (m *Manager) Want(reqs []proxy.ACMERequest) {
 	m.init()
 	reqs = slices.Clone(reqs)
+	for i := range reqs {
+		reqs[i].Domain = strings.ToLower(reqs[i].Domain)
+	}
 	slices.SortFunc(reqs, func(a, b proxy.ACMERequest) int {
 		if a.Domain < b.Domain {
 			return -1
@@ -135,7 +146,25 @@ func (m *Manager) pass(ctx context.Context) time.Duration {
 	wanted := slices.Clone(m.wanted)
 	m.mu.Unlock()
 
+	// Prioritize renewals of existing certificates and domains with fewer
+	// prior failures so a burst of failing domains cannot starve renewals.
+	slices.SortStableFunc(wanted, func(a, b proxy.ACMERequest) int {
+		aRenew := m.hasCertFile(a.Domain)
+		bRenew := m.hasCertFile(b.Domain)
+		if aRenew != bRenew {
+			if aRenew {
+				return -1
+			}
+			return 1
+		}
+		if fa, fb := m.failures[a.Domain].count, m.failures[b.Domain].count; fa != fb {
+			return fa - fb
+		}
+		return strings.Compare(a.Domain, b.Domain)
+	})
+
 	next := checkInterval
+	passFailures := 0
 	for _, req := range wanted {
 		if ctx.Err() != nil {
 			return next
@@ -148,8 +177,14 @@ func (m *Manager) pass(ctx context.Context) time.Duration {
 			next = min(next, time.Until(f.retry))
 			continue
 		}
+		if passFailures >= maxFailuresPerPass {
+			slog.Warn("pausing remaining certificate requests until next retry after repeated failures in one pass", "failures", passFailures)
+			next = min(next, minBackoff)
+			break
+		}
 		slog.Info("requesting certificate", "domain", req.Domain, "ca", req.DirectoryURL)
 		if err := m.obtain(ctx, req); err != nil {
+			passFailures++
 			f := m.failures[req.Domain]
 			f.count++
 			wait := backoff(f.count)
@@ -168,6 +203,11 @@ func (m *Manager) pass(ctx context.Context) time.Duration {
 	return max(next, time.Minute)
 }
 
+func (m *Manager) hasCertFile(domain string) bool {
+	_, err := os.Stat(filepath.Join(m.CertDir, strings.ToLower(domain)+".crt"))
+	return err == nil
+}
+
 // backoff returns how long to wait after the given number of consecutive
 // failures: minBackoff, doubled for every further failure, up to maxBackoff.
 func backoff(failures int) time.Duration {
@@ -182,7 +222,7 @@ func backoff(failures int) time.Duration {
 // staging certificate once LETSENCRYPT_TEST is removed). Certificates the
 // proxy did not obtain itself are left alone until they need renewal.
 func (m *Manager) needsCert(req proxy.ACMERequest) bool {
-	domain := req.Domain
+	domain := strings.ToLower(req.Domain)
 	if ca, err := os.ReadFile(m.issuerPath(domain)); err == nil && strings.TrimSpace(string(ca)) != req.DirectoryURL {
 		return true
 	}
@@ -219,8 +259,12 @@ func (m *Manager) client(ctx context.Context, req proxy.ACMERequest) (*acme.Clie
 	}
 	c := &acme.Client{Key: key, DirectoryURL: req.DirectoryURL, UserAgent: "nginx-proxy"}
 	acct := &acme.Account{}
-	if req.Email != "" {
-		acct.Contact = []string{"mailto:" + req.Email}
+	contact := m.DefaultEmail
+	if contact == "" {
+		contact = req.Email
+	}
+	if contact != "" {
+		acct.Contact = []string{"mailto:" + contact}
 	}
 	if _, err := c.Register(ctx, acct, acme.AcceptTOS); err != nil && !errors.Is(err, acme.ErrAccountAlreadyExists) {
 		return nil, fmt.Errorf("register account: %w", err)
@@ -230,6 +274,7 @@ func (m *Manager) client(ctx context.Context, req proxy.ACMERequest) (*acme.Clie
 }
 
 func (m *Manager) obtain(ctx context.Context, req proxy.ACMERequest) error {
+	req.Domain = strings.ToLower(req.Domain)
 	// Domains become file names in CertDir; never trust them blindly.
 	if !proxy.ValidDomain(req.Domain) {
 		return fmt.Errorf("refusing invalid domain %q", req.Domain)
@@ -283,8 +328,8 @@ func (m *Manager) authorize(ctx context.Context, c *acme.Client, url, domain str
 	if err != nil {
 		return fmt.Errorf("get authorization: %w", err)
 	}
-	if !strings.EqualFold(z.Identifier.Value, domain) {
-		return fmt.Errorf("CA asked to authorize %q in an order for %s", z.Identifier.Value, domain)
+	if z.Identifier.Type != "dns" || !strings.EqualFold(z.Identifier.Value, domain) {
+		return fmt.Errorf("CA asked to authorize %s:%q in an order for %s", z.Identifier.Type, z.Identifier.Value, domain)
 	}
 	if z.Status == acme.StatusValid {
 		return nil
@@ -378,6 +423,7 @@ func (m *Manager) issuerPath(domain string) string {
 }
 
 func (m *Manager) store(domain, directoryURL string, key *ecdsa.PrivateKey, der [][]byte) error {
+	domain = strings.ToLower(domain)
 	if len(der) == 0 {
 		return errors.New("CA returned an empty certificate chain")
 	}
@@ -406,15 +452,30 @@ func (m *Manager) store(domain, directoryURL string, key *ecdsa.PrivateKey, der 
 			chain = append(chain, p...)
 		}
 	}
+	if m.CertMu != nil {
+		m.CertMu.Lock()
+		defer m.CertMu.Unlock()
+	}
 	base := filepath.Join(m.CertDir, domain)
+	oldKey, oldKeyErr := os.ReadFile(base + ".key")
+	restoreKey := func() {
+		if oldKeyErr == nil {
+			_ = writeFile(base+".key", oldKey, 0o600)
+		} else {
+			_ = os.Remove(base + ".key")
+		}
+	}
 	// Write the key first: nginx only picks up the pair once .crt exists.
+	// If a later write fails, roll back .key so an existing certificate keeps working.
 	if err := writeFile(base+".key", pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
 		return err
 	}
 	if err := writeFile(base+".chain.pem", chain, 0o644); err != nil {
+		restoreKey()
 		return err
 	}
 	if err := writeFile(base+".crt", full, 0o644); err != nil {
+		restoreKey()
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(m.issuerPath(domain)), 0o700); err != nil {

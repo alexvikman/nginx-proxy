@@ -47,8 +47,8 @@ map "$proxy_from_trusted:$http_x_forwarded_port" $proxy_x_forwarded_port {
 # scheme used to connect to this server.
 map $http_x_forwarded_proto $proxy_x_forwarded_proto {
 {{- if .TrustDownstreamProxy }}
-    default $http_x_forwarded_proto;
-    ''      $scheme;
+    default       $scheme;
+    "~^(https?)$" $1;
 {{- else }}
     default $scheme;
 {{- end }}
@@ -65,8 +65,8 @@ map $http_x_forwarded_host $proxy_x_forwarded_host {
 
 map $http_x_forwarded_port $proxy_x_forwarded_port {
 {{- if .TrustDownstreamProxy }}
-    default $http_x_forwarded_port;
-    ''      $server_port;
+    default           $server_port;
+    "~^([0-9]{1,5})$" $1;
 {{- else }}
     default $server_port;
 {{- end }}
@@ -195,6 +195,7 @@ proxy_set_header Proxy "";
 
 {{- define "location" }}
     {{- $loc := .Loc }}
+    {{- $root := .Root }}
     {{- if $loc.Override }}
     include {{ globEscape $loc.Override }};
     {{- else }}
@@ -204,14 +205,28 @@ proxy_set_header Proxy "";
         include /etc/nginx/network_internal.conf;
         {{- end }}
         {{- if eq $loc.Proto "uwsgi" }}
-        include uwsgi_params;
+        include /etc/nginx/uwsgi_params;
         # Mitigate httpoxy: never pass a client's Proxy header on as HTTP_PROXY.
         uwsgi_param HTTP_PROXY "";
+        uwsgi_param HTTP_X_REAL_IP $remote_addr;
+        uwsgi_param HTTP_X_FORWARDED_FOR {{ $root.ForwardedForVar }};
+        uwsgi_param HTTP_X_FORWARDED_HOST $proxy_x_forwarded_host;
+        uwsgi_param HTTP_X_FORWARDED_PROTO $proxy_x_forwarded_proto;
+        uwsgi_param HTTP_X_FORWARDED_SSL $proxy_x_forwarded_ssl;
+        uwsgi_param HTTP_X_FORWARDED_PORT $proxy_x_forwarded_port;
+        uwsgi_param HTTP_X_ORIGINAL_URI $request_uri;
         uwsgi_pass uwsgi://{{ $loc.Upstream }};
         {{- else if eq $loc.Proto "fastcgi" }}
-        include fastcgi_params;
+        include /etc/nginx/fastcgi_params;
         # Mitigate httpoxy: never pass a client's Proxy header on as HTTP_PROXY.
         fastcgi_param HTTP_PROXY "";
+        fastcgi_param HTTP_X_REAL_IP $remote_addr;
+        fastcgi_param HTTP_X_FORWARDED_FOR {{ $root.ForwardedForVar }};
+        fastcgi_param HTTP_X_FORWARDED_HOST $proxy_x_forwarded_host;
+        fastcgi_param HTTP_X_FORWARDED_PROTO $proxy_x_forwarded_proto;
+        fastcgi_param HTTP_X_FORWARDED_SSL $proxy_x_forwarded_ssl;
+        fastcgi_param HTTP_X_FORWARDED_PORT $proxy_x_forwarded_port;
+        fastcgi_param HTTP_X_ORIGINAL_URI $request_uri;
         root {{ $loc.Root }};
         fastcgi_pass {{ $loc.Upstream }};
         {{- if $loc.Keepalive }}
@@ -220,9 +235,30 @@ proxy_set_header Proxy "";
         {{- else if or (eq $loc.Proto "grpc") (eq $loc.Proto "grpcs") }}
         grpc_pass {{ $loc.Proto }}://{{ $loc.Upstream }};
         grpc_set_header X-Real-IP $remote_addr;
+        grpc_set_header X-Forwarded-For {{ $root.ForwardedForVar }};
+        grpc_set_header X-Forwarded-Host $proxy_x_forwarded_host;
+        grpc_set_header X-Forwarded-Proto $proxy_x_forwarded_proto;
+        grpc_set_header X-Forwarded-Ssl $proxy_x_forwarded_ssl;
+        grpc_set_header X-Forwarded-Port $proxy_x_forwarded_port;
+        grpc_set_header X-Original-URI $request_uri;
+        grpc_set_header Proxy "";
+        {{- if eq $loc.Proto "grpcs" }}
+        grpc_ssl_server_name on;
+        {{- if $root.UpstreamSSLVerify }}
+        grpc_ssl_verify on;
+        grpc_ssl_trusted_certificate {{ $root.UpstreamSSLCA }};
+        {{- end }}
+        {{- end }}
         {{- else }}
         proxy_pass {{ $loc.Proto }}://{{ $loc.Upstream }}{{ $loc.Dest }};
         set $upstream_keepalive {{ $loc.Keepalive }};
+        {{- if eq $loc.Proto "https" }}
+        proxy_ssl_server_name on;
+        {{- if $root.UpstreamSSLVerify }}
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate {{ $root.UpstreamSSLCA }};
+        {{- end }}
+        {{- end }}
         {{- end }}
         {{- if $loc.AuthFile }}
         auth_basic "{{ $loc.AuthRealm }}";
@@ -237,15 +273,16 @@ proxy_set_header Proxy "";
 
 {{- define "vhost_body" }}
     {{- $vh := .VHost }}
+    {{- $root := .Root }}
     {{- if $vh.ServerTokens }}
     server_tokens {{ $vh.ServerTokens }};
     {{- end }}
-    {{- template "access_log" .Root.EnableAccessLog }}
+    {{- template "access_log" $root.EnableAccessLog }}
     {{- if $vh.Include }}
     include {{ globEscape $vh.Include }};
     {{- end }}
     {{- range $vh.Locations }}
-    {{- template "location" (dict "Loc" .) }}
+    {{- template "location" (dict "Loc" . "Root" $root) }}
     {{- end }}
     {{- if $vh.DefaultRoot }}
     location / {
@@ -333,10 +370,10 @@ server {
     location / {
         {{- if ne $vh.NonGetRedirect "301" }}
         if ($request_method ~ (OPTIONS|POST|PUT|PATCH|DELETE)) {
-            return {{ $vh.NonGetRedirect }} https://$host{{ if ne $vh.ExternalHTTPSPort "443" }}:{{ $vh.ExternalHTTPSPort }}{{ end }}$request_uri;
+            return {{ $vh.NonGetRedirect }} https://{{ $vh.RedirectHost }}{{ if ne $vh.ExternalHTTPSPort "443" }}:{{ $vh.ExternalHTTPSPort }}{{ end }}$request_uri;
         }
         {{- end }}
-        return 301 https://$host{{ if ne $vh.ExternalHTTPSPort "443" }}:{{ $vh.ExternalHTTPSPort }}{{ end }}$request_uri;
+        return 301 https://{{ $vh.RedirectHost }}{{ if ne $vh.ExternalHTTPSPort "443" }}:{{ $vh.ExternalHTTPSPort }}{{ end }}$request_uri;
     }
     {{- else }}
     {{- template "vhost_body" (dict "VHost" $vh "Root" $root) }}

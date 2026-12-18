@@ -24,6 +24,11 @@ const (
 
 	// NetworkInternalConf is the allow list included for NETWORK_ACCESS=internal.
 	NetworkInternalConf = "/etc/nginx/network_internal.conf"
+
+	maxHostsPerContainer     = 100
+	maxACMEHostsPerContainer = 50
+	maxHostLen               = 253
+	maxMatcherLen            = 256
 )
 
 // FS answers whether optional config files exist. It is an interface so the
@@ -55,6 +60,15 @@ type Config struct {
 
 	// ACME lists the certificates the built-in ACME client should obtain.
 	ACME []ACMERequest
+}
+
+// ForwardedForVar returns the nginx variable used for X-Forwarded-For across
+// HTTP, gRPC, FastCGI and uWSGI backends.
+func (c *Config) ForwardedForVar() string {
+	if c.TrustedProxies.Empty() && c.TrustDownstreamProxy {
+		return "$proxy_add_x_forwarded_for"
+	}
+	return "$remote_addr"
 }
 
 // ACMERequest is one domain that should get a certificate.
@@ -98,6 +112,16 @@ type VHost struct {
 	fileKeys []string // names the host's files are looked up under, see fileKeys
 }
 
+// RedirectHost returns the host placed in HTTP-to-HTTPS redirects. On a
+// default_server, reflecting $host would turn any unknown Host header into
+// an open redirect; use the configured host name directly when it is exact.
+func (vh *VHost) RedirectHost() string {
+	if vh.Default && !vh.IsRegex && !strings.Contains(vh.Host, "*") && !strings.HasPrefix(vh.Host, ".") && vh.Host != "_" {
+		return vh.Host
+	}
+	return "$host"
+}
+
 // hostFile returns the first dir/<key><suffix> that exists, or "".
 func (vh *VHost) hostFile(fs FS, dir, suffix string) string {
 	for _, k := range vh.fileKeys {
@@ -110,16 +134,24 @@ func (vh *VHost) hostFile(fs FS, dir, suffix string) string {
 
 // fileKeys returns the names under which the files of a host are looked up
 // in vhost.d, htpasswd and certs: the SHA-1 of a regex host, else the host as
-// the container wrote it and then in lower case. nginx matches server names
-// without regard to case, so basic auth or an include set up for app.test
-// must not be skipped because a container announces App.Test.
+// the container wrote it and then in lower case. Leading-dot hosts (".app.test",
+// which nginx matches for both app.test and *.app.test) also look up without
+// the dot so per-host htpasswd and vhost.d files cannot be bypassed.
 func fileKeys(host string) []string {
 	if strings.HasPrefix(host, "~") {
 		return []string{sha1hex(host)}
 	}
-	keys := []string{host}
-	if l := strings.ToLower(host); l != host {
-		keys = append(keys, l)
+	var keys []string
+	add := func(k string) {
+		if k != "" && !slices.Contains(keys, k) {
+			keys = append(keys, k)
+		}
+	}
+	add(host)
+	add(strings.ToLower(host))
+	if trimmed, ok := strings.CutPrefix(host, "."); ok {
+		add(trimmed)
+		add(strings.ToLower(trimmed))
 	}
 	return keys
 }
@@ -219,7 +251,7 @@ func Build(s Settings, containers []*docker.Container, self *docker.Container, f
 		}
 		b := backend{ctr: ctr, env: env, addr: address(ctr, env, containers, self, selfNets, selfHost, s.PreferIPv6Network)}
 		if b.addr == "" {
-			warn("container shares no network with nginx-proxy, skipping", "container", ctr.ShortName())
+			warn("container shares no network with nginx-proxy, ignoring for routing and ACME", "container", ctr.ShortName())
 		}
 		path := env["VIRTUAL_PATH"]
 		if path == "" {
@@ -249,12 +281,12 @@ func Build(s Settings, containers []*docker.Container, self *docker.Container, f
 			pg.backends = append(pg.backends, b)
 		}
 
-		if s.ACMEEnabled {
+		if s.ACMEEnabled && b.addr != "" {
 			dir := s.ACMECAURI
 			if parseBool(env, "LETSENCRYPT_TEST", false) {
 				dir = LetsEncryptStaging
 			}
-			email := env["LETSENCRYPT_EMAIL"]
+			email := strings.TrimSpace(env["LETSENCRYPT_EMAIL"])
 			if email == "" {
 				email = s.DefaultEmail
 			}
@@ -272,7 +304,9 @@ func Build(s Settings, containers []*docker.Container, self *docker.Container, f
 					warn("ignoring LETSENCRYPT_HOST entry that is not in the container's VIRTUAL_HOST", "container", ctr.ShortName(), "host", d)
 					continue
 				}
-				req := ACMERequest{Domain: byHost[hostKey(d)].host, Email: email, DirectoryURL: dir}
+				// Always normalize ACME domain names to lower case so Linux
+				// filesystems do not create duplicate certificates on case changes.
+				req := ACMERequest{Domain: strings.ToLower(byHost[hostKey(d)].host), Email: email, DirectoryURL: dir}
 				// When containers disagree on the CA, the proxy's own CA
 				// wins, so a LETSENCRYPT_TEST container cannot put a staging
 				// certificate on a host another container serves.
@@ -289,14 +323,19 @@ func Build(s Settings, containers []*docker.Container, self *docker.Container, f
 	}
 
 	for _, hg := range hosts {
-		first := hg.paths[0].backends[0]
+		var allBackends []backend
+		for _, pg := range hg.paths {
+			allBackends = append(allBackends, pg.backends...)
+		}
+		hostBackends := activeBackends(allBackends)
+		first := hostBackends[0]
 		vh := &VHost{
 			Host:     hg.host,
 			IsRegex:  strings.HasPrefix(hg.host, "~"),
 			fileKeys: fileKeys(hg.host),
 		}
 		vh.Default = s.DefaultHost != "" && hostKey(hg.host) == hostKey(s.DefaultHost)
-		vh.SSLPolicy = envOr(first.env, "SSL_POLICY", s.SSLPolicy)
+		vh.SSLPolicy = strictestSSLPolicy(s, hg.host, hostBackends)
 		vh.ServerTokens = strings.TrimSpace(first.env["SERVER_TOKENS"])
 		vh.HTTP2 = labelBool(first.ctr, "http2.enable", s.EnableHTTP2)
 		vh.NonGetRedirect = labelOr(first.ctr, "non-get-redirect", s.NonGetRedirect)
@@ -310,7 +349,7 @@ func Build(s Settings, containers []*docker.Container, self *docker.Container, f
 
 		// Certificate selection, in the same order as upstream nginx-proxy.
 		if !vh.IsRegex {
-			vh.Cert = selectCert(fs, hg.host, first.env["CERT_NAME"])
+			vh.Cert = selectCert(fs, hg.host, hostCertName(hg.host, hostBackends))
 		}
 		if vh.Cert == "" && defaultCertOK && labelBool(first.ctr, "trust-default-cert", s.TrustDefaultCert) {
 			vh.Cert = "default"
@@ -322,15 +361,15 @@ func Build(s Settings, containers []*docker.Container, self *docker.Container, f
 			}
 		}
 
-		method := httpsMethod(envOr(first.env, "HTTPS_METHOD", s.HTTPSMethod))
+		method := strictestHTTPSMethod(s, hg.host, hostBackends)
 		if vh.Cert == "" && (method == "redirect" || method == "nohttp") &&
-			parseBool(first.env, "ENABLE_HTTP_ON_MISSING_CERT", s.EnableHTTPOnMissingCert) {
+			enableHTTPOnMissingCert(s, hostBackends) {
 			method = "noredirect"
 		}
 		vh.ServeHTTP = method != "nohttp"
 		vh.ServeHTTPS = method != "nohttps"
 		vh.Redirect = method == "redirect"
-		if hsts := envOr(first.env, "HSTS", s.HSTS); hsts != "off" && method != "noredirect" && vh.Cert != "" {
+		if hsts := hostHSTS(s, hg.host, hostBackends); hsts != "off" && method != "noredirect" && vh.Cert != "" {
 			vh.HSTS = hsts
 		}
 
@@ -345,9 +384,10 @@ func Build(s Settings, containers []*docker.Container, self *docker.Container, f
 			if pg.path == "/" {
 				hasRoot = true
 			}
-			up := buildUpstream(s, hg.host, pg.path, pg.backends)
+			active := activeBackends(pg.backends)
+			up := buildUpstream(s, hg.host, pg.path, active)
 			cfg.Upstreams = append(cfg.Upstreams, up)
-			vh.Locations = append(vh.Locations, buildLocation(fs, vh, pg.path, up, pg.backends))
+			vh.Locations = append(vh.Locations, buildLocation(fs, vh, pg.path, up, active))
 		}
 		if !hasRoot && s.DefaultRoot != "none" {
 			vh.DefaultRoot = s.DefaultRoot
@@ -484,6 +524,143 @@ func buildLocation(fs FS, vh *VHost, path string, up *Upstream, backends []backe
 	return loc
 }
 
+// activeBackends returns the reachable backends if at least one shares a
+// network with nginx-proxy; otherwise it returns backends unchanged so a lone
+// unreachable container still produces a down placeholder upstream.
+func activeBackends(backends []backend) []backend {
+	var reachable []backend
+	for _, b := range backends {
+		if b.addr != "" {
+			reachable = append(reachable, b)
+		}
+	}
+	if len(reachable) > 0 {
+		return reachable
+	}
+	return backends
+}
+
+func sslPolicyRank(p string) int {
+	switch p {
+	case "Mozilla-Old":
+		return 1
+	case "Mozilla-Intermediate":
+		return 2
+	case "Mozilla-Modern":
+		return 3
+	default:
+		return 2
+	}
+}
+
+func strictestSSLPolicy(s Settings, host string, backends []backend) string {
+	floor := s.MinSSLPolicy
+	if floor == "" {
+		floor = "Mozilla-Intermediate"
+	}
+	best := ""
+	for _, b := range backends {
+		p := envOr(b.env, "SSL_POLICY", s.SSLPolicy)
+		if sslPolicyRank(p) < sslPolicyRank(floor) {
+			warn("container SSL_POLICY is weaker than MIN_SSL_POLICY, using MIN_SSL_POLICY", "container", b.ctr.ShortName(), "host", host, "requested", p, "min", floor)
+			p = floor
+		}
+		if best == "" {
+			best = p
+		} else if p != best {
+			if sslPolicyRank(p) > sslPolicyRank(best) {
+				warn("containers disagree on SSL_POLICY, using the stricter policy", "host", host, "chosen", p, "other", best)
+				best = p
+			} else {
+				warn("containers disagree on SSL_POLICY, using the stricter policy", "host", host, "chosen", best, "other", p)
+			}
+		}
+	}
+	return best
+}
+
+func httpsMethodRank(m string) int {
+	switch m {
+	case "nohttps":
+		return 1
+	case "noredirect":
+		return 2
+	case "redirect":
+		return 3
+	case "nohttp":
+		return 4
+	default:
+		return 3
+	}
+}
+
+func strictestHTTPSMethod(s Settings, host string, backends []backend) string {
+	best := ""
+	for _, b := range backends {
+		m := httpsMethod(envOr(b.env, "HTTPS_METHOD", s.HTTPSMethod))
+		if best == "" {
+			best = m
+		} else if m != best {
+			if httpsMethodRank(m) > httpsMethodRank(best) {
+				warn("containers disagree on HTTPS_METHOD, using the stricter setting", "host", host, "chosen", m, "other", best)
+				best = m
+			} else {
+				warn("containers disagree on HTTPS_METHOD, using the stricter setting", "host", host, "chosen", best, "other", m)
+			}
+		}
+	}
+	return best
+}
+
+func enableHTTPOnMissingCert(s Settings, backends []backend) bool {
+	for _, b := range backends {
+		if !parseBool(b.env, "ENABLE_HTTP_ON_MISSING_CERT", s.EnableHTTPOnMissingCert) {
+			return false
+		}
+	}
+	return true
+}
+
+func hostHSTS(s Settings, host string, backends []backend) string {
+	chosen := ""
+	sawOff := false
+	for _, b := range backends {
+		h := envOr(b.env, "HSTS", s.HSTS)
+		if h == "off" {
+			sawOff = true
+			continue
+		}
+		if chosen == "" {
+			chosen = h
+		} else if h != chosen {
+			warn("containers disagree on HSTS, keeping first enabled value", "host", host, "chosen", chosen, "other", h)
+		}
+	}
+	if chosen == "" {
+		return "off"
+	}
+	if sawOff {
+		warn("containers disagree on HSTS, keeping HSTS enabled", "host", host, "chosen", chosen)
+	}
+	return chosen
+}
+
+func hostCertName(host string, backends []backend) string {
+	chosen := ""
+	for _, b := range backends {
+		c := b.env["CERT_NAME"]
+		if c == "" {
+			continue
+		}
+		if chosen == "" {
+			chosen = c
+		} else if c != chosen {
+			warn("containers disagree on CERT_NAME, using first", "host", host, "chosen", chosen, "other", c)
+		}
+	}
+	return chosen
+}
+
 // internalOnly reports whether a location is limited to internal clients
 // (NETWORK_ACCESS=internal). It fails closed: one of the containers behind
 // the location asking for it is enough, and a value that is neither
@@ -585,20 +762,27 @@ func address(ctr *docker.Container, env map[string]string, all []*docker.Contain
 }
 
 // virtualPort returns the port the container is proxied to: VIRTUAL_PORT,
-// else its only exposed port, else 80.
+// else its only exposed TCP port, else 80.
 func virtualPort(ctr *docker.Container, env map[string]string) string {
 	// Render the parsed number, not the raw value: validateContainer accepts
 	// surrounding whitespace and a sign, which nginx does not.
 	if n, err := strconv.Atoi(strings.TrimSpace(env["VIRTUAL_PORT"])); err == nil {
 		return strconv.Itoa(n)
 	}
-	port := "80"
-	if len(ctr.Config.ExposedPorts) == 1 {
-		for p := range ctr.Config.ExposedPorts {
-			port, _, _ = strings.Cut(p, "/")
+	var tcpPorts []string
+	for p := range ctr.Config.ExposedPorts {
+		portStr, proto, _ := strings.Cut(p, "/")
+		if proto != "" && !strings.EqualFold(proto, "tcp") {
+			continue
+		}
+		if n, err := strconv.Atoi(portStr); err == nil && n >= 1 && n <= 65535 {
+			tcpPorts = append(tcpPorts, strconv.Itoa(n))
 		}
 	}
-	return port
+	if len(tcpPorts) == 1 {
+		return tcpPorts[0]
+	}
+	return "80"
 }
 
 // isContainer reports whether ref, the part after "container:" in a network
@@ -654,6 +838,7 @@ func labelBool(ctr *docker.Container, name string, def bool) bool {
 
 var (
 	domainRe = regexp.MustCompile(`^(?i)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
+	emailRe  = regexp.MustCompile(`^[A-Za-z0-9.!#$%&'*+/=?^_` + "`" + `{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$`)
 	// plainHostRe is what a server name that is not a regular expression is
 	// made of: host name characters and the "*" of a wildcard name.
 	plainHostRe = regexp.MustCompile(`^[A-Za-z0-9._*-]+$`)
@@ -668,12 +853,24 @@ var (
 )
 
 // ValidDomain reports whether d is a plain DNS name, safe to use as a file name.
-func ValidDomain(d string) bool { return len(d) <= 253 && domainRe.MatchString(d) }
+func ValidDomain(d string) bool { return len(d) <= maxHostLen && domainRe.MatchString(d) }
+
+// validEmail reports whether s is a plain email address safe for ACME contact registration.
+func validEmail(s string) bool { return len(s) <= 254 && emailRe.MatchString(s) }
 
 // validateContainer checks every container-supplied value that reaches the
 // nginx config or the filesystem. Containers are not trusted to write nginx
 // directives, so values outside a strict format reject the whole container.
 func validateContainer(env, labels map[string]string) error {
+	if len(splitList(env["VIRTUAL_HOST"])) > maxHostsPerContainer {
+		return fmt.Errorf("VIRTUAL_HOST has more than %d entries", maxHostsPerContainer)
+	}
+	if len(splitList(env["LETSENCRYPT_HOST"])) > maxACMEHostsPerContainer {
+		return fmt.Errorf("LETSENCRYPT_HOST has more than %d entries", maxACMEHostsPerContainer)
+	}
+	if v := strings.TrimSpace(env["LETSENCRYPT_EMAIL"]); v != "" && !validEmail(v) {
+		return fmt.Errorf("LETSENCRYPT_EMAIL is not a valid email address, got %q", v)
+	}
 	if !safeMatcher(env["VIRTUAL_PATH"]) {
 		return fmt.Errorf("VIRTUAL_PATH contains characters that are not allowed, or a named capture")
 	}
@@ -736,6 +933,9 @@ func safeToken(s string) bool {
 // of the same name. A container could use that to empty a variable another
 // host's access rule or forwarded header depends on.
 func safeMatcher(s string) bool {
+	if len(s) > maxMatcherLen || strings.HasPrefix(s, "@") {
+		return false
+	}
 	if !strings.HasPrefix(s, "~") {
 		return safeToken(s)
 	}
@@ -752,7 +952,7 @@ func safeHost(h string) bool {
 		return safeMatcher(h) && !strings.Contains(h, "/")
 	}
 	// "." and ".." are directories when used as a file name.
-	return plainHostRe.MatchString(h) && strings.Trim(h, ".") != ""
+	return len(h) <= maxHostLen && plainHostRe.MatchString(h) && strings.Trim(h, ".") != ""
 }
 
 // hostKey is the name nginx sees for host: server and upstream names are

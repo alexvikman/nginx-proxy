@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -69,6 +70,9 @@ func run() error {
 	if t := settings.TrustedProxies; !t.Empty() {
 		slog.Info("forwarded headers are only believed from TRUSTED_PROXIES",
 			"ranges", len(t.Ranges), "cloudflare", len(t.Cloudflare) > 0, "client_address_from", settings.RealIPHeader)
+	} else if settings.TrustDownstreamProxy {
+		slog.Warn("TRUST_DOWNSTREAM_PROXY=true trusts X-Forwarded-* headers from every client; " +
+			"set TRUSTED_PROXIES to your CDN/load balancer or set TRUST_DOWNSTREAM_PROXY=false")
 	}
 	dockerHost := env["DOCKER_HOST"]
 	if dockerHost == "" {
@@ -105,20 +109,23 @@ func run() error {
 		}
 	}
 
+	var certMu sync.RWMutex
 	var certs *acme.Manager
 	if settings.ACMEEnabled {
 		certs = &acme.Manager{
 			CertDir:      proxy.CertDir,
 			ChallengeDir: proxy.HTMLDir + "/.well-known/acme-challenge",
+			DefaultEmail: settings.DefaultEmail,
 			OnChange:     kick,
 			LocalHTTP:    "127.0.0.1:" + settings.HTTPPort,
+			CertMu:       &certMu,
 		}
 		go certs.Run(ctx)
 	}
 
 	rejected := &quarantine{}
 	sync := func() {
-		if err := reconcile(ctx, cli, srv, settings, selfID, filters, certs, rejected); err != nil {
+		if err := reconcile(ctx, cli, srv, settings, selfID, filters, certs, rejected, &certMu); err != nil {
 			slog.Error("update failed", "err", err)
 		}
 	}
@@ -163,7 +170,7 @@ func run() error {
 	}
 }
 
-func reconcile(ctx context.Context, cli *docker.Client, srv *nginx.Server, s proxy.Settings, selfID string, filters map[string][]string, certs *acme.Manager, rejected *quarantine) error {
+func reconcile(ctx context.Context, cli *docker.Client, srv *nginx.Server, s proxy.Settings, selfID string, filters map[string][]string, certs *acme.Manager, rejected *quarantine, certMu *sync.RWMutex) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -186,7 +193,9 @@ func reconcile(ctx context.Context, cli *docker.Client, srv *nginx.Server, s pro
 		}
 	}
 
-	cfg, changed, err := apply(srv, proxy.Build(s, containers, self, proxy.OSFS{}), rejected)
+	certMu.RLock()
+	cfg, changed, err := apply(ctx, srv, proxy.Build(s, containers, self, proxy.OSFS{}), rejected)
+	certMu.RUnlock()
 	if err != nil {
 		return err
 	}
@@ -209,7 +218,7 @@ type quarantine struct {
 // apply hands the configuration to nginx and returns the configuration that
 // is now live. When nginx rejects it because of some virtual hosts, those are
 // left out so that every other host keeps being updated.
-func apply(srv *nginx.Server, full *proxy.Config, q *quarantine) (*proxy.Config, bool, error) {
+func apply(ctx context.Context, srv *nginx.Server, full *proxy.Config, q *quarantine) (*proxy.Config, bool, error) {
 	conf, err := proxy.Render(full)
 	if err != nil {
 		return nil, false, fmt.Errorf("render: %w", err)
@@ -219,7 +228,7 @@ func apply(srv *nginx.Server, full *proxy.Config, q *quarantine) (*proxy.Config,
 	key := hex.EncodeToString(sum[:]) + fp
 
 	if key != q.key {
-		changed, err := srv.Apply(conf, fp)
+		changed, err := srv.Apply(ctx, conf, fp)
 		var checkErr *nginx.CheckError
 		if !errors.As(err, &checkErr) {
 			if err == nil && len(q.hosts) > 0 {
@@ -233,10 +242,10 @@ func apply(srv *nginx.Server, full *proxy.Config, q *quarantine) (*proxy.Config,
 			if err != nil {
 				return err
 			}
-			return srv.Check(candidate)
+			return srv.Check(ctx, candidate)
 		})
 		if len(bad) == 0 {
-			// Not caused by a virtual host: nothing to leave out.
+			// Not caused by a virtual host (or check timed out): nothing to leave out.
 			*q = quarantine{}
 			return nil, false, err
 		}
@@ -248,7 +257,7 @@ func apply(srv *nginx.Server, full *proxy.Config, q *quarantine) (*proxy.Config,
 	if conf, err = proxy.Render(cfg); err != nil {
 		return nil, false, fmt.Errorf("render: %w", err)
 	}
-	changed, err := srv.Apply(conf, fingerprint(srv, cfg))
+	changed, err := srv.Apply(ctx, conf, fingerprint(srv, cfg))
 	if err != nil {
 		*q = quarantine{}
 		return nil, false, err

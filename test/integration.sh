@@ -67,14 +67,20 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 	-keyout "$WORK/certs/tls.test.key" -out "$WORK/certs/tls.test.crt" 2>/dev/null
 chmod 644 "$WORK/certs/"*
 
-# The proxy runs with the reduced privileges the README recommends, so that
-# setup is the one that is tested.
+# The proxy runs with the reduced privileges and read-only root filesystem the
+# README recommends, so that setup is the one that is tested.
 docker run -d --label "$RUN_ID" --name "$RUN_ID-proxy" --network "$NET" \
 	--cap-drop ALL --cap-add CHOWN --cap-add SETGID --cap-add SETUID --cap-add NET_BIND_SERVICE \
 	--security-opt no-new-privileges \
+	--read-only --pids-limit 256 --memory 256m \
+	--tmpfs /run:rw,noexec,nosuid,nodev,size=4m \
+	--tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+	--tmpfs /etc/nginx/conf.d:rw,noexec,nosuid,nodev,size=16m \
+	--tmpfs /var/cache/nginx:rw,noexec,nosuid,nodev,size=64m \
+	--tmpfs /usr/share/nginx/html/.well-known/acme-challenge:rw,noexec,nosuid,nodev,size=4m \
 	-v /var/run/docker.sock:/tmp/docker.sock:ro \
-	-v "$WORK/certs:/etc/nginx/certs" \
-	-v "$WORK/vhost.d:/etc/nginx/vhost.d" \
+	-v "$WORK/certs:/etc/nginx/certs:ro" \
+	-v "$WORK/vhost.d:/etc/nginx/vhost.d:ro" \
 	-e ENABLE_ACME=false \
 	"$IMAGE" >/dev/null
 docker run -d --label "$RUN_ID" --name "$RUN_ID-client" --network "$NET" \
