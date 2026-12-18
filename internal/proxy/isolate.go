@@ -1,5 +1,10 @@
 package proxy
 
+import (
+	"context"
+	"errors"
+)
+
 // Without returns a copy of c that leaves out the given virtual hosts and
 // their upstreams.
 func (c *Config) Without(hosts []string) *Config {
@@ -46,14 +51,26 @@ func Isolate(cfg *Config, check func(*Config) error) []string {
 	}
 
 	var bad []string
+	aborted := false
+	isAbort := func(err error) bool {
+		return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	}
 	// admit adds group to the accepted hosts, splitting it until the hosts
 	// that cannot be added are found.
 	var admit func(group []*VHost)
 	admit = func(group []*VHost) {
+		if aborted {
+			return
+		}
 		for _, vh := range group {
 			delete(drop, vh.Host)
 		}
-		if check(cfg.without(drop)) == nil {
+		err := check(cfg.without(drop))
+		if err == nil {
+			return
+		}
+		if isAbort(err) {
+			aborted = true
 			return
 		}
 		for _, vh := range group {
@@ -67,5 +84,8 @@ func Isolate(cfg *Config, check func(*Config) error) []string {
 		admit(group[len(group)/2:])
 	}
 	admit(cfg.VHosts)
+	if aborted {
+		return nil
+	}
 	return bad
 }

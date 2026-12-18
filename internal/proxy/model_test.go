@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -643,5 +645,256 @@ func TestNumbersAreNormalized(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("rendered config is missing %q", want)
 		}
+	}
+}
+
+func TestTrustDownstreamProxyDefaultsToFalse(t *testing.T) {
+	s := defaults()
+	if s.TrustDownstreamProxy {
+		t.Fatal("TRUST_DOWNSTREAM_PROXY must default to false")
+	}
+	out := render(t, Build(s, nil, nil, fakeFS{}))
+	if !strings.Contains(out, "proxy_set_header X-Forwarded-For $remote_addr;") {
+		t.Fatal("default config must replace X-Forwarded-For with $remote_addr")
+	}
+	// Even when TRUST_DOWNSTREAM_PROXY=true, proto and port must be validated.
+	s.TrustDownstreamProxy = true
+	out = render(t, Build(s, nil, nil, fakeFS{}))
+	for _, want := range []string{`"~^(https?)$" $1;`, `"~^([0-9]{1,5})$" $1;`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("TRUST_DOWNSTREAM_PROXY=true config is missing %q", want)
+		}
+	}
+}
+
+func TestForwardedHeadersForNonHTTPProtocolsAndUpstreamTLS(t *testing.T) {
+	self := ctr("proxy", nil, nil, map[string]string{"web": "172.20.0.2"})
+	s, err := SettingsFromEnv(map[string]string{
+		"TRUST_DOWNSTREAM_PROXY": "false",
+		"UPSTREAM_SSL_VERIFY":    "true",
+		"UPSTREAM_SSL_CA":        "/etc/ssl/certs/custom-ca.pem",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string][]string{
+		"grpc": {
+			"grpc_set_header X-Real-IP $remote_addr;",
+			"grpc_set_header X-Forwarded-For $remote_addr;",
+			"grpc_set_header X-Forwarded-Host $proxy_x_forwarded_host;",
+			"grpc_set_header X-Forwarded-Proto $proxy_x_forwarded_proto;",
+			"grpc_set_header X-Forwarded-Ssl $proxy_x_forwarded_ssl;",
+			"grpc_set_header X-Forwarded-Port $proxy_x_forwarded_port;",
+			"grpc_set_header X-Original-URI $request_uri;",
+			`grpc_set_header Proxy "";`,
+		},
+		"grpcs": {
+			"grpc_ssl_server_name on;",
+			"grpc_ssl_verify on;",
+			"grpc_ssl_trusted_certificate /etc/ssl/certs/custom-ca.pem;",
+		},
+		"https": {
+			"proxy_ssl_server_name on;",
+			"proxy_ssl_verify on;",
+			"proxy_ssl_trusted_certificate /etc/ssl/certs/custom-ca.pem;",
+		},
+		"fastcgi": {
+			`fastcgi_param HTTP_PROXY "";`,
+			"fastcgi_param HTTP_X_REAL_IP $remote_addr;",
+			"fastcgi_param HTTP_X_FORWARDED_FOR $remote_addr;",
+			"fastcgi_param HTTP_X_FORWARDED_HOST $proxy_x_forwarded_host;",
+			"fastcgi_param HTTP_X_FORWARDED_PROTO $proxy_x_forwarded_proto;",
+			"fastcgi_param HTTP_X_FORWARDED_PORT $proxy_x_forwarded_port;",
+			"fastcgi_param HTTP_X_ORIGINAL_URI $request_uri;",
+		},
+		"uwsgi": {
+			`uwsgi_param HTTP_PROXY "";`,
+			"uwsgi_param HTTP_X_REAL_IP $remote_addr;",
+			"uwsgi_param HTTP_X_FORWARDED_FOR $remote_addr;",
+			"uwsgi_param HTTP_X_FORWARDED_HOST $proxy_x_forwarded_host;",
+			"uwsgi_param HTTP_X_FORWARDED_PROTO $proxy_x_forwarded_proto;",
+			"uwsgi_param HTTP_X_FORWARDED_PORT $proxy_x_forwarded_port;",
+			"uwsgi_param HTTP_X_ORIGINAL_URI $request_uri;",
+		},
+	}
+	for proto, wants := range cases {
+		t.Run(proto, func(t *testing.T) {
+			c := ctr("app", map[string]string{"VIRTUAL_HOST": "app.test", "VIRTUAL_PROTO": proto}, nil, map[string]string{"web": "172.20.0.3"})
+			out := render(t, Build(s, []*docker.Container{self, c}, self, fakeFS{}))
+			for _, w := range wants {
+				if !strings.Contains(out, w) {
+					t.Errorf("%s: rendered config is missing %q", proto, w)
+				}
+			}
+		})
+	}
+}
+
+func TestMultiContainerHostSettingsFailClosed(t *testing.T) {
+	self := ctr("proxy", nil, nil, map[string]string{"web": "172.20.0.2"})
+	fs := fakeFS{CertDir + "/app.test.crt": true, CertDir + "/app.test.key": true}
+
+	// Alphabetically first, unreachable container must not hijack TLS settings or ACME.
+	unreachable := ctr("0-isolated", map[string]string{
+		"VIRTUAL_HOST":                "app.test",
+		"LETSENCRYPT_HOST":            "app.test",
+		"HTTPS_METHOD":                "noredirect",
+		"SSL_POLICY":                  "Mozilla-Old",
+		"HSTS":                        "off",
+		"ENABLE_HTTP_ON_MISSING_CERT": "true",
+	}, nil, map[string]string{"other-net": "172.30.0.9"})
+
+	// Reachable container with looser settings, sorts before strict container.
+	api := ctr("api", map[string]string{
+		"VIRTUAL_HOST": "app.test",
+		"VIRTUAL_PATH": "/api/",
+		"HTTPS_METHOD": "noredirect",
+		"HSTS":         "off",
+	}, nil, map[string]string{"web": "172.20.0.3"})
+
+	// Reachable container with strict TLS settings.
+	frontend := ctr("frontend", map[string]string{
+		"VIRTUAL_HOST":                "app.test",
+		"VIRTUAL_PATH":                "/",
+		"HTTPS_METHOD":                "nohttp",
+		"SSL_POLICY":                  "Mozilla-Modern",
+		"HSTS":                        "max-age=63072000; includeSubDomains",
+		"ENABLE_HTTP_ON_MISSING_CERT": "false",
+	}, nil, map[string]string{"web": "172.20.0.4"})
+
+	cfg := Build(defaults(), []*docker.Container{self, unreachable, api, frontend}, self, fs)
+	if len(cfg.ACME) != 0 {
+		t.Fatalf("unreachable container must not trigger ACME, got %+v", cfg.ACME)
+	}
+	vh := cfg.VHosts[0]
+	if vh.ServeHTTP {
+		t.Error("HTTPS_METHOD=nohttp from frontend must win over noredirect from api")
+	}
+	if vh.SSLPolicy != "Mozilla-Modern" {
+		t.Errorf("SSLPolicy = %q, want Mozilla-Modern", vh.SSLPolicy)
+	}
+	if vh.HSTS != "max-age=63072000; includeSubDomains" {
+		t.Errorf("HSTS = %q, want enabled HSTS from frontend", vh.HSTS)
+	}
+}
+
+func TestMinSSLPolicyFloor(t *testing.T) {
+	self := ctr("proxy", nil, nil, map[string]string{"web": "172.20.0.2"})
+	oldCtr := ctr("app", map[string]string{"VIRTUAL_HOST": "app.test", "SSL_POLICY": "Mozilla-Old"}, nil, map[string]string{"web": "172.20.0.3"})
+
+	// Default MIN_SSL_POLICY is Mozilla-Intermediate: container cannot downgrade to Mozilla-Old.
+	cfg := Build(defaults(), []*docker.Container{self, oldCtr}, self, fakeFS{})
+	if got := cfg.VHosts[0].SSLPolicy; got != "Mozilla-Intermediate" {
+		t.Fatalf("SSLPolicy = %q, want Mozilla-Intermediate", got)
+	}
+
+	// Explicit MIN_SSL_POLICY=Mozilla-Modern enforces TLS 1.3 everywhere.
+	s, err := SettingsFromEnv(map[string]string{"MIN_SSL_POLICY": "Mozilla-Modern"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg = Build(s, []*docker.Container{self, oldCtr}, self, fakeFS{})
+	if got := cfg.VHosts[0].SSLPolicy; got != "Mozilla-Modern" {
+		t.Fatalf("SSLPolicy = %q, want Mozilla-Modern", got)
+	}
+
+	if _, err := SettingsFromEnv(map[string]string{"MIN_SSL_POLICY": "invalid"}); err == nil {
+		t.Fatal("invalid MIN_SSL_POLICY must return an error")
+	}
+}
+
+func TestDefaultHostRedirectPreventsOpenRedirect(t *testing.T) {
+	self := ctr("proxy", nil, nil, map[string]string{"web": "172.20.0.2"})
+	fs := fakeFS{CertDir + "/app.test.crt": true, CertDir + "/app.test.key": true}
+	c := ctr("app", map[string]string{"VIRTUAL_HOST": "app.test"}, nil, map[string]string{"web": "172.20.0.3"})
+	s := defaults()
+	s.DefaultHost = "app.test"
+	out := render(t, Build(s, []*docker.Container{self, c}, self, fs))
+	if !strings.Contains(out, "return 301 https://app.test$request_uri;") {
+		t.Fatalf("DEFAULT_HOST redirect must use exact host, not $host:\n%s", out)
+	}
+	if strings.Contains(out, "return 301 https://$host$request_uri;") {
+		t.Fatal("DEFAULT_HOST redirect must not reflect client $host")
+	}
+}
+
+func TestLeadingDotHostUsesHostFiles(t *testing.T) {
+	self := ctr("proxy", nil, nil, map[string]string{"web": "172.20.0.2"})
+	fs := fakeFS{
+		HtpasswdDir + "/app.test": true,
+		VhostDir + "/app.test":    true,
+	}
+	c := ctr("app", map[string]string{"VIRTUAL_HOST": ".app.test"}, nil, map[string]string{"web": "172.20.0.3"})
+	vh := Build(defaults(), []*docker.Container{self, c}, self, fs).VHosts[0]
+	if vh.Locations[0].AuthFile != HtpasswdDir+"/app.test" {
+		t.Errorf("leading-dot host bypassed basic auth: AuthFile = %q", vh.Locations[0].AuthFile)
+	}
+	if vh.Include != VhostDir+"/app.test" {
+		t.Errorf("leading-dot host bypassed vhost.d include: Include = %q", vh.Include)
+	}
+}
+
+func TestValidationLimitsNamedLocationsAndExposedPorts(t *testing.T) {
+	self := ctr("proxy", nil, nil, map[string]string{"web": "172.20.0.2"})
+
+	// >100 VIRTUAL_HOST entries rejected.
+	var many []string
+	for i := range maxHostsPerContainer + 1 {
+		many = append(many, fmt.Sprintf("h%d.test", i))
+	}
+	tooMany := ctr("many", map[string]string{"VIRTUAL_HOST": strings.Join(many, ",")}, nil, map[string]string{"web": "172.20.0.3"})
+	if cfg := Build(defaults(), []*docker.Container{self, tooMany}, self, fakeFS{}); len(cfg.VHosts) != 0 {
+		t.Fatalf("container with >%d VIRTUAL_HOST entries must be rejected", maxHostsPerContainer)
+	}
+
+	// Overlong host (>253 chars) ignored.
+	longHost := ctr("long", map[string]string{"VIRTUAL_HOST": strings.Repeat("a", 250) + ".test"}, nil, map[string]string{"web": "172.20.0.3"})
+	if cfg := Build(defaults(), []*docker.Container{self, longHost}, self, fakeFS{}); len(cfg.VHosts) != 0 {
+		t.Fatal("overlong VIRTUAL_HOST must be rejected")
+	}
+
+	// Named nginx location (@foo) rejected.
+	namedLoc := ctr("named", map[string]string{"VIRTUAL_HOST": "app.test", "VIRTUAL_PATH": "@internal"}, nil, map[string]string{"web": "172.20.0.3"})
+	if cfg := Build(defaults(), []*docker.Container{self, namedLoc}, self, fakeFS{}); len(cfg.VHosts) != 0 {
+		t.Fatal("named location VIRTUAL_PATH must be rejected")
+	}
+
+	// Invalid LETSENCRYPT_EMAIL rejected.
+	badEmail := ctr("email", map[string]string{"VIRTUAL_HOST": "app.test", "LETSENCRYPT_EMAIL": "not an email"}, nil, map[string]string{"web": "172.20.0.3"})
+	if cfg := Build(defaults(), []*docker.Container{self, badEmail}, self, fakeFS{}); len(cfg.VHosts) != 0 {
+		t.Fatal("invalid LETSENCRYPT_EMAIL must be rejected")
+	}
+
+	// UDP-only or non-numeric ExposedPorts must not be used as TCP upstream port.
+	udp := ctr("udp", map[string]string{"VIRTUAL_HOST": "udp.test"}, nil, map[string]string{"web": "172.20.0.3"}, "53/udp")
+	badPort := ctr("badp", map[string]string{"VIRTUAL_HOST": "badp.test"}, nil, map[string]string{"web": "172.20.0.4"}, "99999/tcp")
+	cfg := Build(defaults(), []*docker.Container{self, udp, badPort}, self, fakeFS{})
+	for _, up := range cfg.Upstreams {
+		if len(up.Servers) != 1 || !strings.HasSuffix(up.Servers[0], ":80") {
+			t.Errorf("expected fallback to port 80, got %v", up.Servers)
+		}
+	}
+}
+
+func TestIsolateAbortsOnContextTimeout(t *testing.T) {
+	self := ctr("proxy", nil, nil, map[string]string{"web": "172.20.0.2"})
+	containers := []*docker.Container{self}
+	for _, h := range []string{"a.test", "b.test", "c.test"} {
+		containers = append(containers, ctr(h, map[string]string{"VIRTUAL_HOST": h}, nil, map[string]string{"web": "172.20.0.3"}))
+	}
+	cfg := Build(defaults(), containers, self, fakeFS{})
+	calls := 0
+	bad := Isolate(cfg, func(c *Config) error {
+		calls++
+		if len(c.VHosts) == 0 {
+			return nil
+		}
+		return context.DeadlineExceeded
+	})
+	if bad != nil {
+		t.Fatalf("Isolate must abort and return nil on timeout, got %v", bad)
+	}
+	if calls > 2 {
+		t.Fatalf("Isolate should stop immediately after timeout, made %d calls", calls)
 	}
 }

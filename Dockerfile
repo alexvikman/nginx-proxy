@@ -11,7 +11,15 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags="-s -w" -o /out/nginx-proxy ./cmd/nginx-proxy
 
-FROM docker.io/library/nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
+# Minimal scratch image for running only the filtering socket proxy:
+# docker build --target socket-proxy -t nginx-proxy-socket-proxy .
+FROM scratch AS socket-proxy
+COPY --from=build /out/nginx-proxy /usr/local/bin/nginx-proxy
+ENV DOCKER_HOST=unix:///tmp/docker.sock
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/nginx-proxy", "socket-proxy"]
+
+FROM docker.io/library/nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8 AS proxy
 ARG VERSION=dev
 ENV NGINX_PROXY_VERSION=${VERSION} \
     DOCKER_HOST=unix:///tmp/docker.sock

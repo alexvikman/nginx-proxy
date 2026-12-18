@@ -2,6 +2,8 @@
 package proxy
 
 import (
+	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -47,6 +49,7 @@ type Settings struct {
 	HTTPSMethod             string
 	HSTS                    string
 	SSLPolicy               string
+	MinSSLPolicy            string
 	HTTPPort                string
 	HTTPSPort               string
 	NonGetRedirect          string
@@ -63,6 +66,8 @@ type Settings struct {
 	TrustDefaultCert        bool
 	TrustDownstreamProxy    bool
 	PreferIPv6Network       bool
+	UpstreamSSLVerify       bool
+	UpstreamSSLCA           string
 
 	// TrustedProxies are the proxies in front (TRUSTED_PROXIES). When set,
 	// they replace TrustDownstreamProxy: the client address is taken from
@@ -105,13 +110,37 @@ func SettingsFromEnv(env map[string]string) (Settings, error) {
 	if !trusted.Empty() && parseBool(env, "TRUST_DOWNSTREAM_PROXY", false) {
 		warn("TRUST_DOWNSTREAM_PROXY=true is ignored: TRUSTED_PROXIES decides which forwarded headers are believed")
 	}
+	sslPolicy := str("SSL_POLICY", "Mozilla-Intermediate")
+	if !slices.Contains(sslPolicies[1:], sslPolicy) {
+		warn("unsupported SSL_POLICY, using Mozilla-Intermediate", "value", sslPolicy)
+		sslPolicy = "Mozilla-Intermediate"
+	}
+	minSSLPolicy := str("MIN_SSL_POLICY", "")
+	if minSSLPolicy == "" {
+		if sslPolicy == "Mozilla-Old" {
+			minSSLPolicy = "Mozilla-Old"
+		} else {
+			minSSLPolicy = "Mozilla-Intermediate"
+		}
+	} else if !slices.Contains(sslPolicies[1:], minSSLPolicy) {
+		return Settings{}, fmt.Errorf("MIN_SSL_POLICY: unsupported policy %q (use Mozilla-Old, Mozilla-Intermediate or Mozilla-Modern)", minSSLPolicy)
+	}
+	if sslPolicyRank(sslPolicy) < sslPolicyRank(minSSLPolicy) {
+		sslPolicy = minSSLPolicy
+	}
+	upstreamSSLVerify := parseBool(env, "UPSTREAM_SSL_VERIFY", false)
+	upstreamSSLCA := str("UPSTREAM_SSL_CA", "/etc/ssl/certs/ca-certificates.crt")
+	if upstreamSSLVerify && (!safeToken(upstreamSSLCA) || !strings.HasPrefix(upstreamSSLCA, "/") || strings.Contains(upstreamSSLCA, "$")) {
+		return Settings{}, fmt.Errorf("UPSTREAM_SSL_CA: %q is not a valid absolute path", upstreamSSLCA)
+	}
 	return Settings{
 		Version:                 str("NGINX_PROXY_VERSION", "dev"),
 		DefaultHost:             str("DEFAULT_HOST", ""),
 		DefaultRoot:             str("DEFAULT_ROOT", "404"),
 		HTTPSMethod:             httpsMethod(str("HTTPS_METHOD", "redirect")),
 		HSTS:                    strings.ReplaceAll(str("HSTS", "max-age=31536000"), `"`, ""),
-		SSLPolicy:               str("SSL_POLICY", "Mozilla-Intermediate"),
+		SSLPolicy:               sslPolicy,
+		MinSSLPolicy:            minSSLPolicy,
 		HTTPPort:                str("HTTP_PORT", "80"),
 		HTTPSPort:               str("HTTPS_PORT", "443"),
 		NonGetRedirect:          str("NON_GET_REDIRECT", "301"),
@@ -126,8 +155,10 @@ func SettingsFromEnv(env map[string]string) (Settings, error) {
 		EnableAccessLog:         !parseBool(env, "DISABLE_ACCESS_LOGS", false),
 		LogJSON:                 parseBool(env, "LOG_JSON", false),
 		TrustDefaultCert:        parseBool(env, "TRUST_DEFAULT_CERT", true),
-		TrustDownstreamProxy:    parseBool(env, "TRUST_DOWNSTREAM_PROXY", true),
+		TrustDownstreamProxy:    parseBool(env, "TRUST_DOWNSTREAM_PROXY", false),
 		PreferIPv6Network:       parseBool(env, "PREFER_IPV6_NETWORK", false),
+		UpstreamSSLVerify:       upstreamSSLVerify,
+		UpstreamSSLCA:           upstreamSSLCA,
 		SHA1UpstreamName:        parseBool(env, "SHA1_UPSTREAM_NAME", false),
 		ACMEEnabled:             parseBool(env, "ENABLE_ACME", true),
 		ACMECAURI:               str("ACME_CA_URI", LetsEncryptProduction),

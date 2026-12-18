@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -102,7 +103,7 @@ func newKey(t *testing.T) *ecdsa.PrivateKey {
 
 func TestChallengeTokensAreFileNames(t *testing.T) {
 	for _, bad := range []string{
-		"", ".", "..", "../../../../etc/nginx/conf.d/evil.conf", "a/b", `a\b`, "a b", "a\nb", "a.conf", "a;b", "tok\x00en",
+		"", ".", "..", "../../../../etc/nginx/conf.d/evil.conf", "a/b", `a\b`, "a b", "a\nb", "a.conf", "a;b", "tok\x00en", strings.Repeat("a", 256),
 	} {
 		if tokenRe.MatchString(bad) {
 			t.Errorf("token %q must be refused", bad)
@@ -195,5 +196,50 @@ func TestAccountKeyIsNotReplacedWhenUnreadable(t *testing.T) {
 	}
 	if _, err := loadOrCreateKey(blocked); err == nil {
 		t.Fatal("a key that cannot be read must be an error, not a reason to make a new one")
+	}
+}
+
+func TestStoreNormalizesDomainAndLocksCertMu(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.RWMutex
+	m := &Manager{CertDir: dir, CertMu: &mu}
+	key := newKey(t)
+	if err := m.store("App.Test", proxy.LetsEncryptProduction, key, [][]byte{selfSigned(t, "app.test", key)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "app.test.crt")); err != nil {
+		t.Fatalf("expected lowercase app.test.crt, err=%v", err)
+	}
+	if m.needsCert(proxy.ACMERequest{Domain: "APP.TEST", DirectoryURL: proxy.LetsEncryptProduction}) {
+		t.Fatal("needsCert must match stored lowercase certificate regardless of case")
+	}
+}
+
+func TestStoreRollsBackKeyIfCertWriteFails(t *testing.T) {
+	dir := t.TempDir()
+	m := &Manager{CertDir: dir}
+	origKey := newKey(t)
+	if err := m.store("app.test", proxy.LetsEncryptProduction, origKey, [][]byte{selfSigned(t, "app.test", origKey)}); err != nil {
+		t.Fatal(err)
+	}
+	beforeKey, err := os.ReadFile(filepath.Join(dir, "app.test.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace app.test.crt with a directory so os.Rename onto it fails.
+	crtPath := filepath.Join(dir, "app.test.crt")
+	if err := os.Remove(crtPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(crtPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newK := newKey(t)
+	if err := m.store("app.test", proxy.LetsEncryptProduction, newK, [][]byte{selfSigned(t, "app.test", newK)}); err == nil {
+		t.Fatal("expected store to fail when .crt cannot be replaced")
+	}
+	afterKey, err := os.ReadFile(filepath.Join(dir, "app.test.key"))
+	if err != nil || string(afterKey) != string(beforeKey) {
+		t.Fatal("existing .key must be restored when .crt write fails")
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alexvikman/nginx-proxy/internal/docker"
@@ -62,6 +63,20 @@ type summary struct {
 	ID string `json:"Id"`
 }
 
+// listedContainer includes Names internally so inspect can match by name or ID
+// before calling Docker's inspect endpoint; only summary{ID} is sent to clients.
+type listedContainer struct {
+	ID    string   `json:"Id"`
+	Names []string `json:"Names"`
+}
+
+func (c listedContainer) matches(ref string) bool {
+	if c.ID == ref || (len(ref) >= 12 && strings.HasPrefix(c.ID, ref)) {
+		return true
+	}
+	return slices.Contains(c.Names, "/"+ref)
+}
+
 // Options configure a Handler.
 type Options struct {
 	// EnvKeys are the container environment variables passed on; all
@@ -97,6 +112,8 @@ type Handler struct {
 	filterID     string
 	version      string
 	slots        chan struct{}
+	seenMu       sync.Mutex
+	seenVisible  map[string]struct{}
 }
 
 // New returns a Handler that forwards to dockerHost (DOCKER_HOST syntax).
@@ -120,6 +137,7 @@ func New(dockerHost string, o Options) (*Handler, error) {
 		filterID:     FilterID(o.EnvKeys, o.LabelPrefix),
 		version:      o.Version,
 		slots:        make(chan struct{}, maxInFlight),
+		seenVisible:  map[string]struct{}{},
 	}, nil
 }
 
@@ -297,17 +315,99 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "unexpected response from Docker")
 		return
 	}
+	if h.listFilters != "" {
+		h.rememberVisible(summaries)
+	}
 	writeJSON(w, summaries)
+}
+
+func (h *Handler) rememberVisible(summaries []summary) {
+	h.seenMu.Lock()
+	defer h.seenMu.Unlock()
+	if len(h.seenVisible) > 10000 {
+		clear(h.seenVisible)
+	}
+	for _, s := range summaries {
+		if s.ID != "" {
+			h.seenVisible[s.ID] = struct{}{}
+		}
+	}
+}
+
+func (h *Handler) rememberVisibleID(id string) {
+	if id == "" {
+		return
+	}
+	h.seenMu.Lock()
+	defer h.seenMu.Unlock()
+	if len(h.seenVisible) > 10000 {
+		clear(h.seenVisible)
+	}
+	h.seenVisible[id] = struct{}{}
+}
+
+func (h *Handler) forgetVisibleID(id string) bool {
+	h.seenMu.Lock()
+	defer h.seenMu.Unlock()
+	_, ok := h.seenVisible[id]
+	delete(h.seenVisible, id)
+	return ok
 }
 
 func (h *Handler) inspect(w http.ResponseWriter, r *http.Request, ref string) {
 	ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 	defer cancel()
-	resp := h.forward(ctx, w, "/containers/"+ref+"/json", nil)
-	if resp == nil {
+
+	var listed []listedContainer
+	matchedListed := false
+	if h.listFilters != "" {
+		var err error
+		listed, err = h.listedAll(ctx)
+		if err != nil {
+			slog.Error("Docker API request failed", "err", err)
+			writeError(w, http.StatusBadGateway, "Docker API unreachable")
+			return
+		}
+		for _, c := range listed {
+			if c.matches(ref) {
+				matchedListed = true
+				break
+			}
+		}
+		// When SelfID is unknown, nothing outside the filters can be visible;
+		// avoid touching /containers/<ref>/json altogether.
+		if !matchedListed && h.selfID == "" {
+			writeError(w, http.StatusNotFound, "No such container: "+ref)
+			return
+		}
+	}
+
+	resp, err := h.get(ctx, "/containers/"+ref+"/json", nil)
+	if err != nil {
+		slog.Error("Docker API request failed", "path", "/containers/"+ref+"/json", "err", err)
+		writeError(w, http.StatusBadGateway, "Docker API unreachable")
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		// Always return the exact same 404 shape as an excluded container so
+		// Docker version wording cannot be used as an existence oracle.
+		writeError(w, http.StatusNotFound, "No such container: "+ref)
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		var body struct {
+			Message string `json:"message"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&body)
+		msg := body.Message
+		if len(msg) > 512 {
+			msg = msg[:512]
+		}
+		writeError(w, resp.StatusCode, msg)
+		return
+	}
+
 	// Decoding into docker.Container keeps exactly the fields nginx-proxy
 	// reads; everything else in Docker's response is dropped.
 	var ctr docker.Container
@@ -315,8 +415,8 @@ func (h *Handler) inspect(w http.ResponseWriter, r *http.Request, ref string) {
 		writeError(w, http.StatusBadGateway, "unexpected response from Docker")
 		return
 	}
-	if h.listFilters != "" {
-		visible, err := h.visible(ctx, &ctr)
+	if h.listFilters != "" && !matchedListed {
+		visible, err := h.visibleAfterList(ctx, &ctr, listed)
 		if err != nil {
 			slog.Error("Docker API request failed", "err", err)
 			writeError(w, http.StatusBadGateway, "Docker API unreachable")
@@ -328,6 +428,9 @@ func (h *Handler) inspect(w http.ResponseWriter, r *http.Request, ref string) {
 			writeError(w, http.StatusNotFound, "No such container: "+ref)
 			return
 		}
+	}
+	if h.listFilters != "" && matchedListed {
+		h.rememberVisibleID(ctr.ID)
 	}
 	ctr.Config.Env = slices.DeleteFunc(ctr.Config.Env, func(kv string) bool {
 		k, _, _ := strings.Cut(kv, "=")
@@ -341,17 +444,24 @@ func (h *Handler) inspect(w http.ResponseWriter, r *http.Request, ref string) {
 	writeJSON(w, &ctr)
 }
 
-// visible reports whether ctr passes the container filters, stopped
-// containers included, or shares a network with the socket proxy.
-func (h *Handler) visible(ctx context.Context, ctr *docker.Container) (bool, error) {
+func (h *Handler) listedAll(ctx context.Context) ([]listedContainer, error) {
 	q := withFilters(h.listFilters)
 	q.Set("all", "1")
-	var listed []summary
+	var listed []listedContainer
 	if err := h.getJSON(ctx, "/containers/json", q, &listed); err != nil {
-		return false, err
+		return nil, err
 	}
-	if slices.Contains(listed, summary{ID: ctr.ID}) {
-		return true, nil
+	return listed, nil
+}
+
+// visibleAfterList reports whether ctr is in listed (covering short ID refs)
+// or shares a network with the socket proxy.
+func (h *Handler) visibleAfterList(ctx context.Context, ctr *docker.Container, listed []listedContainer) (bool, error) {
+	for _, c := range listed {
+		if c.ID == ctr.ID {
+			h.rememberVisibleID(ctr.ID)
+			return true, nil
+		}
 	}
 	if h.selfID == "" {
 		return false, nil
@@ -368,6 +478,30 @@ func (h *Handler) visible(ctx context.Context, ctr *docker.Container) (bool, err
 		}
 	}
 	return false, nil
+}
+
+// eventVisible reports whether a container event for id should be forwarded
+// when ContainerFilters is configured.
+func (h *Handler) eventVisible(ctx context.Context, id, action string) bool {
+	if id == "" {
+		return false
+	}
+	if action == "destroy" {
+		return h.forgetVisibleID(id)
+	}
+	tctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	listed, err := h.listedAll(tctx)
+	if err != nil {
+		return false
+	}
+	for _, c := range listed {
+		if c.ID == id {
+			h.rememberVisibleID(id)
+			return true
+		}
+	}
+	return false
 }
 
 // getJSON decodes a 200 response from Docker into out.
@@ -403,6 +537,9 @@ func (h *Handler) events(w http.ResponseWriter, r *http.Request) {
 		var ev docker.Event
 		if err := dec.Decode(&ev); err != nil {
 			return
+		}
+		if h.listFilters != "" && ev.Type == "container" && !h.eventVisible(r.Context(), ev.Actor.ID, ev.Action) {
+			continue
 		}
 		if err := enc.Encode(&ev); err != nil {
 			return

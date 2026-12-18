@@ -71,6 +71,9 @@ func fakeDocker(t *testing.T) (*httptest.Server, *recorder) {
 		case "/events":
 			w.(http.Flusher).Flush()
 			io.WriteString(w, `{"Type":"container","Action":"start","Actor":{"ID":"abc123","Attributes":{"com.example.secret":"s3cr3t","image":"app"}}}`+"\n")
+			io.WriteString(w, `{"Type":"container","Action":"start","Actor":{"ID":"hidden999","Attributes":{"image":"secret-db"}}}`+"\n")
+			io.WriteString(w, `{"Type":"container","Action":"destroy","Actor":{"ID":"abc123","Attributes":{"image":"app"}}}`+"\n")
+			io.WriteString(w, `{"Type":"container","Action":"destroy","Actor":{"ID":"hidden999","Attributes":{"image":"secret-db"}}}`+"\n")
 			io.WriteString(w, `{"Type":"network","Action":"connect","Actor":{"ID":"n1","Attributes":{"container":"abc123"}}}`+"\n")
 		default:
 			t.Errorf("request reached Docker: %s %s", r.Method, r.URL)
@@ -179,8 +182,8 @@ func TestEventsCarryOnlyWhatIsRead(t *testing.T) {
 	for sc.Scan() {
 		lines = append(lines, sc.Text())
 	}
-	if len(lines) != 2 {
-		t.Fatalf("want 2 events, got %q", lines)
+	if len(lines) != 5 {
+		t.Fatalf("want 5 events, got %q", lines)
 	}
 	for _, l := range lines {
 		if strings.Contains(l, "Attributes") || strings.Contains(l, "s3cr3t") {
@@ -326,5 +329,38 @@ func TestInspectFollowsTheFilters(t *testing.T) {
 	u, _ := url.ParseRequestURI(strings.TrimPrefix(list, "GET "))
 	if u == nil || u.Query().Get("all") != "1" || u.Query().Get("filters") != `{"label":["route=no"]}` {
 		t.Errorf("unexpected visibility check %q", list)
+	}
+	// When SelfID is unknown and filters exclude the container, /containers/<ref>/json must not even be called.
+	for _, r := range seen.all() {
+		if strings.Contains(r, "/containers/abc123/json") {
+			t.Errorf("excluded container must not be inspected at Docker when SelfID is unknown: %v", seen.all())
+		}
+	}
+}
+
+func TestEventsRespectContainerFilters(t *testing.T) {
+	srv, _ := newProxy(t, map[string][]string{"label": {"route=yes"}})
+	resp, err := http.Get(srv.URL + "/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	sc := bufio.NewScanner(resp.Body)
+	var got []docker.Event
+	for sc.Scan() {
+		var ev docker.Event
+		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, ev)
+	}
+	// Expect abc123 start + abc123 destroy + network connect; hidden999 must be filtered out.
+	if len(got) != 3 {
+		t.Fatalf("want 3 filtered events, got %+v", got)
+	}
+	for _, ev := range got {
+		if ev.Actor.ID == "hidden999" {
+			t.Fatalf("excluded container leaked through /events: %+v", ev)
+		}
 	}
 }

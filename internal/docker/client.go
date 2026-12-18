@@ -55,7 +55,13 @@ func NewHTTP(host string) (*http.Client, string, error) {
 		}
 		return &http.Client{Transport: tr}, "http://docker", nil
 	case "tcp", "http":
-		return &http.Client{}, "http://" + u.Host, nil
+		if u.Host == "" {
+			return nil, "", fmt.Errorf("docker host %q has no address", host)
+		}
+		// Never route Docker API traffic through HTTP_PROXY from the environment.
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = nil
+		return &http.Client{Transport: tr}, "http://" + u.Host, nil
 	default:
 		return nil, "", fmt.Errorf("unsupported docker host scheme %q (use unix:// or tcp://)", u.Scheme)
 	}
@@ -262,13 +268,18 @@ func SelfID(ctx context.Context, c *Client) string {
 		}
 	}
 	host, err := os.Hostname()
-	if err != nil {
+	if err != nil || len(host) < 12 {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	ctr, err := c.Inspect(ctx, host)
 	if err != nil {
+		return ""
+	}
+	// Only trust the hostname fallback when it is a prefix of the container's
+	// own ID (Docker's default), so a custom hostname cannot match another container.
+	if !strings.HasPrefix(ctr.ID, host) {
 		return ""
 	}
 	return ctr.ID

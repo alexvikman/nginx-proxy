@@ -42,6 +42,14 @@ func runSocketProxy() error {
 	selfID := docker.SelfID(ctx, cli)
 	if selfID == "" && len(filters) > 0 {
 		slog.Warn("could not determine the socket proxy's own container; only containers that match DOCKER_CONTAINER_FILTERS can be inspected, so nginx-proxy may not find its own container")
+	} else if selfID != "" {
+		ictx, icancel := context.WithTimeout(ctx, 5*time.Second)
+		selfCtr, err := cli.Inspect(ictx, selfID)
+		icancel()
+		if err == nil && len(selfCtr.NetworkSettings.Networks) > 1 {
+			slog.Warn("socket proxy is attached to multiple networks; attach it only to a dedicated internal network shared with nginx-proxy",
+				"networks", len(selfCtr.NetworkSettings.Networks))
+		}
 	}
 	h, err := socketproxy.New(dockerHost, socketproxy.Options{
 		EnvKeys:          proxy.ContainerEnv,
