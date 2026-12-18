@@ -29,46 +29,57 @@ ghcr.io/alexvikman/nginx-proxy:latest
 
 ```yaml
 services:
-  # The only container with the Docker socket. It answers the four read
-  # requests the proxy makes and has no published port.
+  # The only container with the Docker socket (minimal scratch image, no shell).
+  # It answers the four read requests the proxy makes and has no published port.
   socket-proxy:
-    image: ghcr.io/alexvikman/nginx-proxy:latest
-    command: socket-proxy
+    image: ghcr.io/alexvikman/nginx-proxy:socket-proxy
     networks: [docker-api]
     volumes:
       - /var/run/docker.sock:/tmp/docker.sock:ro
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     read_only: true
+    pids_limit: 64
+    mem_limit: 64m
     restart: unless-stopped
 
   proxy:
     image: ghcr.io/alexvikman/nginx-proxy:latest
-    networks: [default, docker-api]
+    networks: [proxy, docker-api]
     ports:
       - "80:80"
       - "443:443"
     environment:
       DOCKER_HOST: tcp://socket-proxy:2375
       DEFAULT_EMAIL: ops@example.com
-      TRUST_DOWNSTREAM_PROXY: "false" # no other proxy in front of this one
-      # Behind Cloudflare or a load balancer, use this instead:
+      # Behind Cloudflare or a load balancer, set this:
       # TRUSTED_PROXIES: cloudflare
     volumes:
       - certs:/etc/nginx/certs
     cap_drop: [ALL]
     cap_add: [CHOWN, SETGID, SETUID, NET_BIND_SERVICE]
     security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /run:rw,noexec,nosuid,nodev,size=4m
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+      - /etc/nginx/conf.d:rw,noexec,nosuid,nodev,size=16m
+      - /var/cache/nginx:rw,noexec,nosuid,nodev,size=64m
+      - /usr/share/nginx/html/.well-known/acme-challenge:rw,noexec,nosuid,nodev,size=4m
+    pids_limit: 256
+    mem_limit: 256m
     depends_on: [socket-proxy]
     restart: unless-stopped
 
   whoami:
     image: traefik/whoami
+    networks: [proxy]
     environment:
       VIRTUAL_HOST: whoami.example.com
       LETSENCRYPT_HOST: whoami.example.com
 
 networks:
+  proxy:
   docker-api:
     internal: true
 
@@ -329,19 +340,40 @@ master run as root. The nginx workers, which handle the traffic, run as the
 warning at startup when they can, which is the case for a world-writable
 socket or a socket group with the id of the image's `nginx` group.
 
-**Container privileges.** The proxy needs four capabilities: to bind ports
-80 and 443, and to start the nginx workers as an unprivileged user.
+**Container privileges and read-only rootfs.** The proxy needs four
+capabilities: to bind ports 80 and 443, and to start the nginx workers as an
+unprivileged user (keeping root master + `nginx` worker separation so a
+compromised worker cannot read `0600` private TLS keys or the ACME account
+key). Run it with `read_only: true`, `noexec,nosuid,nodev` tmpfs mounts, and
+resource limits (`pids_limit`, `mem_limit`):
 
 ```yaml
     cap_drop: [ALL]
     cap_add: [CHOWN, SETGID, SETUID, NET_BIND_SERVICE]
     security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /run:rw,noexec,nosuid,nodev,size=4m
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+      - /etc/nginx/conf.d:rw,noexec,nosuid,nodev,size=16m
+      - /var/cache/nginx:rw,noexec,nosuid,nodev,size=64m
+      - /usr/share/nginx/html/.well-known/acme-challenge:rw,noexec,nosuid,nodev,size=4m
+    pids_limit: 256
+    mem_limit: 256m
 ```
 
 The end-to-end tests run the proxy this way. Without `DAC_OVERRIDE`, root in
 the container can only write certificates to a directory it owns. That is the
 case for a named volume. A bind-mounted directory of another user needs a
 `chown` to root, or `DAC_OVERRIDE` added.
+
+**Network segmentation and host hardening.** Only attach containers that
+should actually be routed to the proxy's network — keep databases, caches
+and internal admin services on separate `internal: true` networks so a
+compromised nginx worker cannot reach them. In production, also enable
+Docker `userns-remap` (or Rootless Docker) on the host, and when running
+behind Cloudflare or a load balancer, firewall ports 80/443 on the host to
+only accept connections from those trusted ranges.
 
 **Forwarded headers.** `TRUST_DOWNSTREAM_PROXY` defaults to `false`, so
 `X-Forwarded-Proto`, `-Host`, `-Port`, `-For` and `X-Real-IP` are derived
@@ -359,11 +391,12 @@ client addresses before relying on it.
 
 ### Socket proxy
 
-The same image runs as a filtering Docker API proxy with the `socket-proxy`
-command (a minimal `FROM scratch` build is also available with
-`docker build --target socket-proxy`). It answers the four requests above
-and refuses everything else, so a compromised proxy cannot start, stop or
-exec into containers. It also
+A minimal `FROM scratch` image (containing only the static Go binary, with
+no shell, busybox or nginx) is published as
+`ghcr.io/alexvikman/nginx-proxy:socket-proxy` (and versioned tags
+`<version>-socket-proxy`). The main image also supports the `socket-proxy`
+command. It answers the four requests above and refuses everything else, so
+a compromised proxy cannot start, stop or exec into containers. It also
 rebuilds every response from the fields the proxy reads: of other
 containers' environment variables only those in
 [Proxied containers](#proxied-containers) are passed on, of their labels only
@@ -430,14 +463,16 @@ Images are published to GitHub Container Registry for `linux/amd64` and
 
 | Tag | Updated |
 |---|---|
-| `latest` | every merge to `main` |
-| `sha-<commit>` | every build |
-| `<version>`, `<major>.<minor>` | on `v*` git tags |
+| `latest`, `socket-proxy` | every merge to `main` |
+| `sha-<commit>`, `sha-<commit>-socket-proxy` | every build |
+| `<version>`, `<major>.<minor>` (and `-socket-proxy`) | on `v*` git tags |
 
 Dependabot checks the nginx and Go base images and Go modules daily and
-opens a pull request for each update. The unit, end-to-end and ACME tests run
-on it, and a maintainer reviews and merges it: nothing is merged
-automatically. A merge publishes a new image right away.
+opens a pull request for each update. The unit, end-to-end, ACME and Grype
+image vulnerability checks run on it, and a maintainer reviews and merges
+it: nothing is merged automatically. A merge publishes new signed images
+right away. A daily scheduled workflow also scans the published images for
+newly disclosed OS or Go CVEs.
 
 The nginx and Go base images are pinned by digest in the `Dockerfile`, so
 an image tag that is published again with new content, for instance with

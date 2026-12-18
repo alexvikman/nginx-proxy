@@ -84,9 +84,10 @@ func (s *Server) Check(ctx context.Context, conf []byte) error {
 	return s.testConfig(ctx, "")
 }
 
-// checkIsolated tests conf via a temporary wrapper nginx.conf in the same
-// directory as MainConfPath (so relative includes like uwsgi_params keep
-// resolving against /etc/nginx) without ever overwriting live ConfPath.
+// checkIsolated tests conf via a temporary wrapper nginx.conf without ever
+// overwriting live ConfPath. It prefers the directory of MainConfPath (so any
+// custom relative includes keep resolving) and falls back to os.TempDir() when
+// the root filesystem is read-only.
 func (s *Server) checkIsolated(ctx context.Context, conf []byte) (error, bool) {
 	mainPath := s.MainConfPath
 	if mainPath == "" {
@@ -102,10 +103,14 @@ func (s *Server) checkIsolated(ctx context.Context, conf []byte) (error, bool) {
 		return nil, false
 	}
 
-	mainDir := filepath.Dir(mainPath)
-	cand, err := os.CreateTemp(mainDir, ".nginx-proxy-candidate-*.conf")
+	tmpDir := filepath.Dir(mainPath)
+	cand, err := os.CreateTemp(tmpDir, ".nginx-proxy-candidate-*.conf")
 	if err != nil {
-		return nil, false
+		tmpDir = os.TempDir()
+		cand, err = os.CreateTemp(tmpDir, ".nginx-proxy-candidate-*.conf")
+		if err != nil {
+			return nil, false
+		}
 	}
 	candPath := cand.Name()
 	defer os.Remove(candPath)
@@ -132,7 +137,7 @@ func (s *Server) checkIsolated(ctx context.Context, conf []byte) (error, bool) {
 	fmt.Fprintf(&includes, "include %s;", candPath)
 
 	wrapped := re.ReplaceAllString(string(mainData), includes.String())
-	wrap, err := os.CreateTemp(mainDir, ".nginx-proxy-check-*.conf")
+	wrap, err := os.CreateTemp(tmpDir, ".nginx-proxy-check-*.conf")
 	if err != nil {
 		return nil, false
 	}

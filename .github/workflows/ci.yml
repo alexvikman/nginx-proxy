@@ -77,15 +77,26 @@ jobs:
           tags: nginx-proxy:test
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Build scratch socket-proxy image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: socket-proxy
+          load: true
+          tags: nginx-proxy:socket-proxy-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
       - name: Routing, TLS, events and rollback
         run: test/integration.sh nginx-proxy:test
       - name: Built-in ACME against Pebble
         run: test/acme.sh nginx-proxy:test
-      - name: Docker API through the socket proxy
-        run: test/socket-proxy.sh nginx-proxy:test
+      - name: Docker API through the scratch socket proxy
+        run: test/socket-proxy.sh nginx-proxy:test nginx-proxy:socket-proxy-test
       - name: Forwarded headers from TRUSTED_PROXIES
         run: test/trusted-proxies.sh nginx-proxy:test
-      - name: Scan image for OS and package vulnerabilities
+      - name: Scan images for OS and package vulnerabilities
         # Verified via Go's module checksum database (sum.golang.org); catches
         # fixable HIGH/CRITICAL CVEs in Alpine, OpenSSL, PCRE2, nginx and Go.
-        run: go run github.com/anchore/grype/cmd/grype@v0.104.0 docker:nginx-proxy:test --fail-on high --only-fixed
+        run: |
+          go run github.com/anchore/grype/cmd/grype@v0.104.0 docker:nginx-proxy:test --fail-on high --only-fixed
+          go run github.com/anchore/grype/cmd/grype@v0.104.0 docker:nginx-proxy:socket-proxy-test --fail-on high --only-fixed

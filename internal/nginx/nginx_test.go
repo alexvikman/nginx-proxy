@@ -116,3 +116,38 @@ func TestCheckRespectsCancelledContext(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestCheckIsolatedFallsBackToTempDirWhenReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	roDir := filepath.Join(dir, "etc-nginx")
+	confD := filepath.Join(roDir, "conf.d")
+	if err := os.MkdirAll(confD, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mainConf := filepath.Join(roDir, "nginx.conf")
+	if err := os.WriteFile(mainConf, []byte("http {\n    include "+filepath.Join(confD, "*.conf")+";\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	liveConf := filepath.Join(confD, "default.conf")
+	if err := os.WriteFile(liveConf, []byte("# live\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Make etc-nginx read-only (simulating read_only: true rootfs with writable /tmp and conf.d).
+	if err := os.Chmod(roDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+
+	stub := filepath.Join(dir, "fake-nginx")
+	script := `#!/bin/sh
+set -e
+[ "$(cat "` + liveConf + `")" = "# live" ]
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Bin: stub, ConfPath: liveConf, MainConfPath: mainConf}
+	if err := srv.Check(context.Background(), []byte("# candidate\n")); err != nil {
+		t.Fatalf("Check under read-only mainDir failed: %v", err)
+	}
+}

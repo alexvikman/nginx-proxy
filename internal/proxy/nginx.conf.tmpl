@@ -205,7 +205,7 @@ proxy_set_header Proxy "";
         include /etc/nginx/network_internal.conf;
         {{- end }}
         {{- if eq $loc.Proto "uwsgi" }}
-        include uwsgi_params;
+        include /etc/nginx/uwsgi_params;
         # Mitigate httpoxy: never pass a client's Proxy header on as HTTP_PROXY.
         uwsgi_param HTTP_PROXY "";
         uwsgi_param HTTP_X_REAL_IP $remote_addr;
@@ -217,7 +217,7 @@ proxy_set_header Proxy "";
         uwsgi_param HTTP_X_ORIGINAL_URI $request_uri;
         uwsgi_pass uwsgi://{{ $loc.Upstream }};
         {{- else if eq $loc.Proto "fastcgi" }}
-        include fastcgi_params;
+        include /etc/nginx/fastcgi_params;
         # Mitigate httpoxy: never pass a client's Proxy header on as HTTP_PROXY.
         fastcgi_param HTTP_PROXY "";
         fastcgi_param HTTP_X_REAL_IP $remote_addr;

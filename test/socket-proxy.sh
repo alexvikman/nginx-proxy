@@ -4,10 +4,12 @@
 # network. Checks that routing and events still work, that other containers'
 # secrets are filtered out, and that write requests are refused.
 #
-# Usage: test/socket-proxy.sh [image]   (default: nginx-proxy:test)
+# Usage: test/socket-proxy.sh [proxy-image] [socket-proxy-image]
+#   (default: nginx-proxy:test for both)
 set -euo pipefail
 
 IMAGE="${1:-nginx-proxy:test}"
+SOCKET_PROXY_IMAGE="${2:-$IMAGE}"
 RUN_ID="np-sp-$$"
 NET="$RUN_ID"
 DOCKER_NET="$RUN_ID-docker"
@@ -63,14 +65,21 @@ docker network create --internal "$DOCKER_NET" >/dev/null
 docker run -d --label "$RUN_ID" --name "$RUN_ID-socket-proxy" \
 	--network "$DOCKER_NET" --network-alias socket-proxy \
 	--cap-drop ALL --security-opt no-new-privileges --read-only \
+	--pids-limit 64 --memory 64m \
 	-v /var/run/docker.sock:/tmp/docker.sock:ro \
 	-e DOCKER_CONTAINER_FILTERS="$FILTERS" \
-	"$IMAGE" socket-proxy >/dev/null
+	"$SOCKET_PROXY_IMAGE" socket-proxy >/dev/null
 
 # The proxy and a client both join the internal network before they start.
 docker create --label "$RUN_ID" --name "$RUN_ID-proxy" --network "$NET" \
 	--cap-drop ALL --cap-add CHOWN --cap-add SETGID --cap-add SETUID --cap-add NET_BIND_SERVICE \
 	--security-opt no-new-privileges \
+	--read-only --pids-limit 256 --memory 256m \
+	--tmpfs /run:rw,noexec,nosuid,nodev,size=4m \
+	--tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+	--tmpfs /etc/nginx/conf.d:rw,noexec,nosuid,nodev,size=16m \
+	--tmpfs /var/cache/nginx:rw,noexec,nosuid,nodev,size=64m \
+	--tmpfs /usr/share/nginx/html/.well-known/acme-challenge:rw,noexec,nosuid,nodev,size=4m \
 	-e DOCKER_HOST=tcp://socket-proxy:2375 -e ENABLE_ACME=false -e DOCKER_CONTAINER_FILTERS="$FILTERS" \
 	"$IMAGE" >/dev/null
 docker create --label "$RUN_ID" --name "$RUN_ID-client" --network "$NET" \
