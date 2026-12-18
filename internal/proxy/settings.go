@@ -31,6 +31,8 @@ var ContainerEnv = []string{
 	"NETWORK_ACCESS",
 	"SERVER_TOKENS",
 	"SSL_POLICY",
+	"SSL_VERIFY_CLIENT",
+	"SSL_VERIFY_DEPTH",
 	"VIRTUAL_DEST",
 	"VIRTUAL_HOST",
 	"VIRTUAL_HOST_MULTIPORTS",
@@ -50,6 +52,8 @@ type Settings struct {
 	HSTS                    string
 	SSLPolicy               string
 	MinSSLPolicy            string
+	SSLVerifyClient         string
+	SSLVerifyDepth          string
 	HTTPPort                string
 	HTTPSPort               string
 	NonGetRedirect          string
@@ -59,6 +63,8 @@ type Settings struct {
 	ACMEChallenge           bool
 	ACMEAcceptUnknownHost   bool
 	EnableHTTP2             bool
+	EnableHTTP3             bool
+	EnableProxyProtocol     bool
 	EnableIPv6              bool
 	EnableHTTPOnMissingCert bool
 	EnableAccessLog         bool
@@ -103,12 +109,34 @@ func SettingsFromEnv(env map[string]string) (Settings, error) {
 	if err != nil {
 		return Settings{}, err
 	}
-	realIPHeader, err := ParseRealIPHeader(env["REAL_IP_HEADER"], trusted)
-	if err != nil {
-		return Settings{}, err
+	enableProxyProtocol := parseBool(env, "ENABLE_PROXY_PROTOCOL", false)
+	if enableProxyProtocol && trusted.Empty() {
+		return Settings{}, fmt.Errorf("ENABLE_PROXY_PROTOCOL=true requires TRUSTED_PROXIES to be set so only your load balancer can supply client addresses")
+	}
+	var realIPHeader string
+	rawRealIP := strings.TrimSpace(env["REAL_IP_HEADER"])
+	if enableProxyProtocol && (rawRealIP == "" || rawRealIP == "proxy_protocol") {
+		realIPHeader = "proxy_protocol"
+	} else {
+		realIPHeader, err = ParseRealIPHeader(rawRealIP, trusted)
+		if err != nil {
+			return Settings{}, err
+		}
 	}
 	if !trusted.Empty() && parseBool(env, "TRUST_DOWNSTREAM_PROXY", false) {
 		warn("TRUST_DOWNSTREAM_PROXY=true is ignored: TRUSTED_PROXIES decides which forwarded headers are believed")
+	}
+	sslVerifyClient := str("SSL_VERIFY_CLIENT", "")
+	if !slices.Contains(verifyClientModes, sslVerifyClient) {
+		return Settings{}, fmt.Errorf("SSL_VERIFY_CLIENT: unsupported value %q (use on, off, optional or optional_no_ca)", sslVerifyClient)
+	}
+	sslVerifyDepth := ""
+	if v := str("SSL_VERIFY_DEPTH", ""); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 10 {
+			return Settings{}, fmt.Errorf("SSL_VERIFY_DEPTH must be an integer between 1 and 10, got %q", v)
+		}
+		sslVerifyDepth = strconv.Itoa(n)
 	}
 	sslPolicy := str("SSL_POLICY", "Mozilla-Intermediate")
 	if !slices.Contains(sslPolicies[1:], sslPolicy) {
@@ -141,6 +169,8 @@ func SettingsFromEnv(env map[string]string) (Settings, error) {
 		HSTS:                    strings.ReplaceAll(str("HSTS", "max-age=31536000"), `"`, ""),
 		SSLPolicy:               sslPolicy,
 		MinSSLPolicy:            minSSLPolicy,
+		SSLVerifyClient:         sslVerifyClient,
+		SSLVerifyDepth:          sslVerifyDepth,
 		HTTPPort:                str("HTTP_PORT", "80"),
 		HTTPSPort:               str("HTTPS_PORT", "443"),
 		NonGetRedirect:          str("NON_GET_REDIRECT", "301"),
@@ -150,6 +180,8 @@ func SettingsFromEnv(env map[string]string) (Settings, error) {
 		ACMEChallenge:           str("ACME_HTTP_CHALLENGE_LOCATION", "true") != "false",
 		ACMEAcceptUnknownHost:   parseBool(env, "ACME_HTTP_CHALLENGE_ACCEPT_UNKNOWN_HOST", false),
 		EnableHTTP2:             parseBool(env, "ENABLE_HTTP2", true),
+		EnableHTTP3:             parseBool(env, "ENABLE_HTTP3", false),
+		EnableProxyProtocol:     enableProxyProtocol,
 		EnableIPv6:              parseBool(env, "ENABLE_IPV6", false),
 		EnableHTTPOnMissingCert: parseBool(env, "ENABLE_HTTP_ON_MISSING_CERT", true),
 		EnableAccessLog:         !parseBool(env, "DISABLE_ACCESS_LOGS", false),

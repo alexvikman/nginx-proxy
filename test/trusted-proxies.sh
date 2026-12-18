@@ -148,6 +148,7 @@ refused() { # NAME ENV...
 }
 refused "TRUSTED_PROXIES=0.0.0.0/0" -e TRUSTED_PROXIES=0.0.0.0/0
 refused "cloudflare with another proxy and no REAL_IP_HEADER" -e TRUSTED_PROXIES="cloudflare,$LB_IP"
+refused "ENABLE_PROXY_PROTOCOL=true without TRUSTED_PROXIES" -e ENABLE_PROXY_PROTOCOL=true
 
 echo "passed: $PASS, failed: $FAIL"
 ((FAIL == 0))

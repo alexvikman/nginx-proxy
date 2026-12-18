@@ -69,10 +69,14 @@ func run() error {
 	}
 	if t := settings.TrustedProxies; !t.Empty() {
 		slog.Info("forwarded headers are only believed from TRUSTED_PROXIES",
-			"ranges", len(t.Ranges), "cloudflare", len(t.Cloudflare) > 0, "client_address_from", settings.RealIPHeader)
+			"ranges", len(t.Ranges), "cloudflare", len(t.Cloudflare) > 0,
+			"client_address_from", settings.RealIPHeader, "proxy_protocol", settings.EnableProxyProtocol)
 	} else if settings.TrustDownstreamProxy {
 		slog.Warn("TRUST_DOWNSTREAM_PROXY=true trusts X-Forwarded-* headers from every client; " +
 			"set TRUSTED_PROXIES to your CDN/load balancer or set TRUST_DOWNSTREAM_PROXY=false")
+	}
+	if settings.EnableHTTP3 {
+		slog.Info("HTTP/3 (QUIC) is enabled", "udp_port", settings.HTTPSPort)
 	}
 	dockerHost := env["DOCKER_HOST"]
 	if dockerHost == "" {
@@ -112,12 +116,18 @@ func run() error {
 	var certMu sync.RWMutex
 	var certs *acme.Manager
 	if settings.ACMEEnabled {
+		localHTTP := "127.0.0.1:" + settings.HTTPPort
+		if settings.EnableProxyProtocol {
+			// Port HTTPPort requires a PROXY protocol header on every TCP connection,
+			// so skip the plain-HTTP loopback self-check.
+			localHTTP = ""
+		}
 		certs = &acme.Manager{
 			CertDir:      proxy.CertDir,
 			ChallengeDir: proxy.HTMLDir + "/.well-known/acme-challenge",
 			DefaultEmail: settings.DefaultEmail,
 			OnChange:     kick,
-			LocalHTTP:    "127.0.0.1:" + settings.HTTPPort,
+			LocalHTTP:    localHTTP,
 			CertMu:       &certMu,
 		}
 		go certs.Run(ctx)

@@ -98,9 +98,14 @@ type VHost struct {
 	HSTS              string // "" when disabled
 	SSLPolicy         string
 	HTTP2             bool
+	HTTP3             bool
 	Cert              string // certificate base name in CertDir, "" when HTTPS has no usable cert
 	ChainFile         bool
 	DHParam           string
+	ClientCA          string // path to client CA certificate for mTLS, "" when disabled
+	ClientCRL         string // path to client certificate revocation list, "" when none
+	VerifyClient      string // nginx ssl_verify_client value when ClientCA is set
+	VerifyDepth       string // nginx ssl_verify_depth value, "" for default
 	ServerTokens      string
 	NonGetRedirect    string
 	ExternalHTTPSPort string
@@ -338,6 +343,8 @@ func Build(s Settings, containers []*docker.Container, self *docker.Container, f
 		vh.SSLPolicy = strictestSSLPolicy(s, hg.host, hostBackends)
 		vh.ServerTokens = strings.TrimSpace(first.env["SERVER_TOKENS"])
 		vh.HTTP2 = labelBool(first.ctr, "http2.enable", s.EnableHTTP2)
+		// HTTP/3 is opt-in at the proxy level: containers may disable it, never enable it.
+		vh.HTTP3 = s.EnableHTTP3 && labelBool(first.ctr, "http3.enable", true)
 		vh.NonGetRedirect = labelOr(first.ctr, "non-get-redirect", s.NonGetRedirect)
 		// As for VIRTUAL_PORT, render the parsed number: "+8443" is a valid
 		// integer but not a valid port in a redirect URL.
@@ -358,6 +365,31 @@ func Build(s Settings, containers []*docker.Container, self *docker.Container, f
 			vh.ChainFile = fs.Exists(CertDir + "/" + vh.Cert + ".chain.pem")
 			if p := CertDir + "/" + vh.Cert + ".dhparam.pem"; fs.Exists(p) {
 				vh.DHParam = p
+			}
+			ca, crl := selectClientCA(fs, vh)
+			verify := strictestVerifyClient(s, hg.host, ca != "", hostBackends)
+			switch verify {
+			case "", "off":
+			case "on", "optional":
+				if ca == "" {
+					warn("SSL_VERIFY_CLIENT requested without a client CA certificate; refusing HTTPS handshakes until <host>.ca.crt or default.ca.crt is mounted",
+						"host", hg.host, "mode", verify)
+					vh.Cert = ""
+					vh.ChainFile = false
+					vh.DHParam = ""
+				} else {
+					vh.ClientCA = ca
+					vh.ClientCRL = crl
+					vh.VerifyClient = verify
+					vh.VerifyDepth = hostVerifyDepth(s, hostBackends)
+				}
+			case "optional_no_ca":
+				vh.ClientCA = ca
+				vh.ClientCRL = crl
+				vh.VerifyClient = verify
+				if ca != "" {
+					vh.VerifyDepth = hostVerifyDepth(s, hostBackends)
+				}
 			}
 		}
 
@@ -426,6 +458,8 @@ func (c *Config) Files() []string {
 			add(CertDir + "/" + vh.Cert + ".key")
 		}
 		add(vh.DHParam)
+		add(vh.ClientCA)
+		add(vh.ClientCRL)
 		add(vh.Include)
 		for _, l := range vh.Locations {
 			add(l.Override)
@@ -661,6 +695,78 @@ func hostCertName(host string, backends []backend) string {
 	return chosen
 }
 
+// selectClientCA finds the client CA certificate and optional CRL for vh:
+// <host>.ca.crt, then <cert>.ca.crt, then default.ca.crt.
+func selectClientCA(fs FS, vh *VHost) (ca, crl string) {
+	if p := vh.hostFile(fs, CertDir, ".ca.crt"); p != "" {
+		ca = p
+	} else if vh.Cert != "" && fs.Exists(CertDir+"/"+vh.Cert+".ca.crt") {
+		ca = CertDir + "/" + vh.Cert + ".ca.crt"
+	} else if fs.Exists(CertDir + "/default.ca.crt") {
+		ca = CertDir + "/default.ca.crt"
+	}
+	if ca != "" {
+		if p := strings.TrimSuffix(ca, ".ca.crt") + ".crl.pem"; fs.Exists(p) {
+			crl = p
+		}
+	}
+	return ca, crl
+}
+
+func verifyClientRank(v string) int {
+	switch v {
+	case "off":
+		return 1
+	case "optional_no_ca":
+		return 2
+	case "optional":
+		return 3
+	case "on":
+		return 4
+	default:
+		return 0
+	}
+}
+
+func strictestVerifyClient(s Settings, host string, hasCA bool, backends []backend) string {
+	def := s.SSLVerifyClient
+	if def == "" && hasCA {
+		def = "on"
+	}
+	floor := s.SSLVerifyClient
+	best := ""
+	for _, b := range backends {
+		v := envOr(b.env, "SSL_VERIFY_CLIENT", def)
+		if floor != "" && verifyClientRank(v) < verifyClientRank(floor) {
+			warn("container SSL_VERIFY_CLIENT is weaker than proxy setting, keeping proxy setting",
+				"container", b.ctr.ShortName(), "host", host, "requested", v, "proxy", floor)
+			v = floor
+		}
+		if best == "" {
+			best = v
+		} else if v != best {
+			if verifyClientRank(v) > verifyClientRank(best) {
+				warn("containers disagree on SSL_VERIFY_CLIENT, using the stricter setting", "host", host, "chosen", v, "other", best)
+				best = v
+			} else {
+				warn("containers disagree on SSL_VERIFY_CLIENT, using the stricter setting", "host", host, "chosen", best, "other", v)
+			}
+		}
+	}
+	return best
+}
+
+func hostVerifyDepth(s Settings, backends []backend) string {
+	for _, b := range backends {
+		if v := strings.TrimSpace(b.env["SSL_VERIFY_DEPTH"]); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				return strconv.Itoa(n)
+			}
+		}
+	}
+	return s.SSLVerifyDepth
+}
+
 // internalOnly reports whether a location is limited to internal clients
 // (NETWORK_ACCESS=internal). It fails closed: one of the containers behind
 // the location asking for it is enough, and a value that is neither
@@ -844,12 +950,13 @@ var (
 	plainHostRe = regexp.MustCompile(`^[A-Za-z0-9._*-]+$`)
 	// namedCaptureRe finds a named group, (?<name>...) or (?P<name>...), but
 	// not the lookbehinds (?<=...) and (?<!...).
-	namedCaptureRe = regexp.MustCompile(`\(\?P?<[^=!]`)
-	pathRe         = regexp.MustCompile(`^(/[A-Za-z0-9._~%/:@!&=+,-]*)?$`)
-	generatedRe    = regexp.MustCompile(`(?i)(^|-)[0-9a-f]{40}$`)
-	loadBalanceRe  = regexp.MustCompile(`^(least_conn|ip_hash|random(\s+two(\s+least_conn)?)?|hash\s+[^\s;{}'"#\\]+(\s+consistent)?)\s*;$`)
-	sslPolicies    = []string{"", "Mozilla-Modern", "Mozilla-Intermediate", "Mozilla-Old"}
-	protos         = []string{"", "http", "https", "uwsgi", "fastcgi", "grpc", "grpcs"}
+	namedCaptureRe    = regexp.MustCompile(`\(\?P?<[^=!]`)
+	pathRe            = regexp.MustCompile(`^(/[A-Za-z0-9._~%/:@!&=+,-]*)?$`)
+	generatedRe       = regexp.MustCompile(`(?i)(^|-)[0-9a-f]{40}$`)
+	loadBalanceRe     = regexp.MustCompile(`^(least_conn|ip_hash|random(\s+two(\s+least_conn)?)?|hash\s+[^\s;{}'"#\\]+(\s+consistent)?)\s*;$`)
+	sslPolicies       = []string{"", "Mozilla-Modern", "Mozilla-Intermediate", "Mozilla-Old"}
+	verifyClientModes = []string{"", "on", "off", "optional", "optional_no_ca"}
+	protos            = []string{"", "http", "https", "uwsgi", "fastcgi", "grpc", "grpcs"}
 )
 
 // ValidDomain reports whether d is a plain DNS name, safe to use as a file name.
@@ -895,6 +1002,14 @@ func validateContainer(env, labels map[string]string) error {
 	}
 	if v := strings.TrimSpace(env["SSL_POLICY"]); !slices.Contains(sslPolicies, v) {
 		return fmt.Errorf("unsupported SSL_POLICY %q", v)
+	}
+	if v := strings.TrimSpace(env["SSL_VERIFY_CLIENT"]); !slices.Contains(verifyClientModes, v) {
+		return fmt.Errorf("unsupported SSL_VERIFY_CLIENT %q", v)
+	}
+	if v := strings.TrimSpace(env["SSL_VERIFY_DEPTH"]); v != "" {
+		if n, err := strconv.Atoi(v); err != nil || n < 1 || n > 10 {
+			return fmt.Errorf("SSL_VERIFY_DEPTH must be an integer between 1 and 10, got %q", v)
+		}
 	}
 	if v := strings.TrimSpace(env["SERVER_TOKENS"]); !slices.Contains([]string{"", "on", "off", "build"}, v) {
 		return fmt.Errorf("SERVER_TOKENS must be on, off or build, got %q", v)
